@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Pressable,
   ScrollView,
@@ -10,12 +11,14 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { File, Paths } from 'expo-file-system';
 import * as Haptics from 'expo-haptics';
+import * as Sharing from 'expo-sharing';
 import {
   ArrowDown,
   ArrowUp,
   Bell,
-  FileSpreadsheet,
+  Download,
   FolderSync,
   Mic,
   Moon,
@@ -23,9 +26,11 @@ import {
   Sliders,
   Smartphone,
   Sun,
+  Upload,
 } from 'lucide-react-native';
 import { CategoryEditorModal } from '../../components/CategoryEditorModal';
 import { CategoryIcon, getCategoryColor } from '../../components/CategoryIcons';
+import { CsvImportModal } from '../../components/CsvImportModal';
 import {
   DevAlertBanner,
   DevBadge,
@@ -39,9 +44,11 @@ import {
   formatWholeOrCents,
   parseDollarsToCents,
 } from '../../utils/budget';
+import { parseBudgetCsv, type ParsedCsvResult } from '../../utils/csv';
 import {
   formatMonthTitle,
   formatYM,
+  getTodayYMD,
 } from '../../utils/dates';
 
 const THEME_OPTIONS: {
@@ -67,26 +74,45 @@ export default function SettingsScreen() {
     viewYear,
     viewMonth,
     categories,
+    defaultBudgetCents,
     transactionCount,
     getBudgetForMonth,
+    hasCustomBudgetForMonth,
+    saveDefaultBudget,
     saveBudgetForMonth,
+    clearBudgetOverrideForMonth,
     addCategory,
     editCategory,
     moveCategory,
     removeCategory,
+    getImportHashes,
+    importCsvBatch,
+    exportAllCsvText,
   } = useBudgetData();
   const insets = useSafeAreaInsets();
 
   const activeMonthKey = formatYM(viewYear, viewMonth);
-  const activeBudgetCents = getBudgetForMonth(activeMonthKey);
+  const hasMonthOverride = hasCustomBudgetForMonth(activeMonthKey);
+  const [budgetScope, setBudgetScope] = useState<'default' | 'month'>('default');
+
+  const displayedCapCents =
+    budgetScope === 'default'
+      ? defaultBudgetCents
+      : getBudgetForMonth(activeMonthKey);
 
   const [budgetDraft, setBudgetDraft] = useState<string | null>(null);
   const [budgetSavedLabel, setBudgetSavedLabel] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingCategory, setEditingCategory] = useState<Category | null>(null);
 
+  // CSV state
+  const [csvBusy, setCsvBusy] = useState<'import' | 'export' | null>(null);
+  const [csvModalOpen, setCsvModalOpen] = useState(false);
+  const [csvFileName, setCsvFileName] = useState('');
+  const [csvParsed, setCsvParsed] = useState<ParsedCsvResult | null>(null);
+
   const budgetInput =
-    budgetDraft ?? (ready ? (activeBudgetCents / 100).toFixed(2) : '');
+    budgetDraft ?? (ready ? (displayedCapCents / 100).toFixed(2) : '');
 
   const handleSelectTheme = (pref: ThemePreference) => {
     void Haptics.selectionAsync();
@@ -98,15 +124,32 @@ export default function SettingsScreen() {
     if (cents === null) {
       Alert.alert(
         'Invalid Budget Cap',
-        'Please enter a positive dollar amount (for example, 2500 or 2500.50).'
+        'Please enter a positive dollar amount (for example, 1400 or 2500.50).'
       );
       return;
     }
-    await saveBudgetForMonth(activeMonthKey, cents);
+    if (budgetScope === 'default') {
+      await saveDefaultBudget(cents);
+      setBudgetSavedLabel(
+        `Default cap set to ${formatWholeOrCents(cents)} for all months`
+      );
+    } else {
+      await saveBudgetForMonth(activeMonthKey, cents);
+      setBudgetSavedLabel(
+        `Custom cap set to ${formatWholeOrCents(cents)} for ${formatMonthTitle(viewYear, viewMonth)}`
+      );
+    }
     setBudgetDraft(null);
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    setTimeout(() => setBudgetSavedLabel(null), 2600);
+  };
+
+  const handleResetMonthOverride = async () => {
+    void Haptics.selectionAsync();
+    await clearBudgetOverrideForMonth(activeMonthKey);
+    setBudgetDraft(null);
     setBudgetSavedLabel(
-      `Saved ${formatWholeOrCents(cents)} for ${formatMonthTitle(viewYear, viewMonth)}`
+      `${formatMonthTitle(viewYear, viewMonth)} now uses default (${formatWholeOrCents(defaultBudgetCents)})`
     );
     setTimeout(() => setBudgetSavedLabel(null), 2600);
   };
@@ -121,6 +164,84 @@ export default function SettingsScreen() {
     void Haptics.selectionAsync();
     setEditingCategory(cat);
     setEditorOpen(true);
+  };
+
+  const handlePickImportCsv = async () => {
+    void Haptics.selectionAsync();
+    setCsvBusy('import');
+    try {
+      const picked = await File.pickFileAsync({
+        mimeTypes: ['*/*'],
+      });
+      if (picked.canceled) {
+        return;
+      }
+      const pickedFile = picked.result;
+      const rawText = await pickedFile.text();
+      const existingHashes = await getImportHashes();
+      const parsed = parseBudgetCsv(rawText, existingHashes);
+
+      if (parsed.spendingRows.length === 0) {
+        Alert.alert(
+          'No Expenses Found',
+          'This file did not contain any valid expense rows. Expected Daily Pocket or Mint Daily Budget CSV headers.'
+        );
+        return;
+      }
+
+      setCsvFileName(pickedFile.name || 'import.csv');
+      setCsvParsed(parsed);
+      setCsvModalOpen(true);
+    } catch (err) {
+      Alert.alert(
+        'Could Not Read CSV',
+        err instanceof Error ? err.message : 'Unable to open the selected file.'
+      );
+    } finally {
+      setCsvBusy(null);
+    }
+  };
+
+  const handleExportCsv = async () => {
+    void Haptics.selectionAsync();
+    setCsvBusy('export');
+    try {
+      const { csvText, count } = await exportAllCsvText();
+      if (count === 0) {
+        Alert.alert(
+          'Nothing to Export Yet',
+          'Add or import at least one expense before exporting a CSV backup.'
+        );
+        return;
+      }
+      const outFile = new File(
+        Paths.cache,
+        `mint-daily-budget-${getTodayYMD()}.csv`
+      );
+      outFile.create({ overwrite: true });
+      await outFile.write(csvText);
+
+      const canShare = await Sharing.isAvailableAsync();
+      if (!canShare) {
+        Alert.alert(
+          'Export Saved',
+          `Saved ${count.toLocaleString('en-US')} rows to ${outFile.uri}`
+        );
+        return;
+      }
+      await Sharing.shareAsync(outFile.uri, {
+        mimeType: 'text/csv',
+        dialogTitle: 'Export Mint Daily Budget CSV',
+        UTI: 'public.comma-separated-values-text',
+      });
+    } catch (err) {
+      Alert.alert(
+        'Export Failed',
+        err instanceof Error ? err.message : 'Unable to export CSV.'
+      );
+    } finally {
+      setCsvBusy(null);
+    }
   };
 
   return (
@@ -139,7 +260,7 @@ export default function SettingsScreen() {
       >
         <View style={styles.header}>
           <Text style={[styles.title, { color: theme.text }]}>Settings</Text>
-          <DevBadge stage="live" milestone="MVP Live" />
+          <DevBadge stage="live" milestone="M4 Live" />
         </View>
 
         {/* LIVE: Monthly Budget Cap */}
@@ -158,10 +279,68 @@ export default function SettingsScreen() {
                 Monthly Budget Cap
               </Text>
               <Text style={[styles.cardSub, { color: theme.textMuted }]}>
-                {formatMonthTitle(viewYear, viewMonth)} · Resets on the 1st
+                {budgetScope === 'default'
+                  ? 'Applies to all months without a custom cap'
+                  : `Custom override for ${formatMonthTitle(viewYear, viewMonth)}`}
               </Text>
             </View>
             <DevBadge stage="live" milestone="M1" />
+          </View>
+
+          <View style={styles.scopeRow}>
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setBudgetScope('default');
+                setBudgetDraft(null);
+              }}
+              style={[
+                styles.scopePill,
+                {
+                  backgroundColor:
+                    budgetScope === 'default' ? theme.ctaBg : theme.surfaceAlt,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.scopeText,
+                  {
+                    color:
+                      budgetScope === 'default' ? theme.ctaText : theme.textSec,
+                  },
+                ]}
+              >
+                All Months (Default)
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setBudgetScope('month');
+                setBudgetDraft(null);
+              }}
+              style={[
+                styles.scopePill,
+                {
+                  backgroundColor:
+                    budgetScope === 'month' ? theme.ctaBg : theme.surfaceAlt,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.scopeText,
+                  {
+                    color:
+                      budgetScope === 'month' ? theme.ctaText : theme.textSec,
+                  },
+                ]}
+                numberOfLines={1}
+              >
+                {formatMonthTitle(viewYear, viewMonth)} Only
+              </Text>
+            </Pressable>
           </View>
 
           <View style={styles.budgetRow}>
@@ -181,7 +360,7 @@ export default function SettingsScreen() {
                 value={budgetInput}
                 onChangeText={setBudgetDraft}
                 keyboardType="decimal-pad"
-                placeholder="2500.00"
+                placeholder="1400.00"
                 placeholderTextColor={theme.textMuted}
                 returnKeyType="done"
                 onSubmitEditing={() => void handleSaveBudget()}
@@ -202,6 +381,17 @@ export default function SettingsScreen() {
             </Pressable>
           </View>
 
+          {hasMonthOverride ? (
+            <Pressable
+              onPress={() => void handleResetMonthOverride()}
+              style={styles.resetOverrideBtn}
+            >
+              <Text style={[styles.resetOverrideText, { color: theme.accent }]}>
+                {formatMonthTitle(viewYear, viewMonth)} has a custom cap · Tap to reset to default ({formatWholeOrCents(defaultBudgetCents)})
+              </Text>
+            </Pressable>
+          ) : null}
+
           {budgetSavedLabel ? (
             <Text style={[styles.savedHint, { color: theme.good }]}>
               {budgetSavedLabel}
@@ -209,7 +399,83 @@ export default function SettingsScreen() {
           ) : null}
         </View>
 
-        {/* LIVE IN M1: Categories Manager */}
+        {/* LIVE: CSV Import & Export (M4) */}
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: theme.surface,
+              borderColor: theme.cardBorder,
+            },
+          ]}
+        >
+          <View style={styles.cardHeader}>
+            <View>
+              <Text style={[styles.cardTitle, { color: theme.text }]}>
+                CSV Import &amp; Export
+              </Text>
+              <Text style={[styles.cardSub, { color: theme.textMuted }]}>
+                {transactionCount.toLocaleString('en-US')} transaction
+                {transactionCount === 1 ? '' : 's'} stored locally
+              </Text>
+            </View>
+            <DevBadge stage="live" milestone="M4" />
+          </View>
+
+          <Text style={[styles.csvHint, { color: theme.textSec }]}>
+            Supports Daily Pocket (dailypay-export.csv) with automatic deduplication &amp; category mapping, plus full CSV backups.
+          </Text>
+
+          <View style={styles.csvBtnRow}>
+            <Pressable
+              disabled={csvBusy !== null}
+              onPress={() => void handlePickImportCsv()}
+              style={({ pressed }) => [
+                styles.csvBtn,
+                { backgroundColor: theme.ctaBg },
+                (pressed || csvBusy !== null) && { opacity: 0.8 },
+              ]}
+            >
+              {csvBusy === 'import' ? (
+                <ActivityIndicator size="small" color={theme.ctaText} />
+              ) : (
+                <>
+                  <Download size={15} color={theme.ctaText} strokeWidth={2.2} />
+                  <Text style={[styles.csvBtnText, { color: theme.ctaText }]}>
+                    Import CSV
+                  </Text>
+                </>
+              )}
+            </Pressable>
+
+            <Pressable
+              disabled={csvBusy !== null}
+              onPress={() => void handleExportCsv()}
+              style={({ pressed }) => [
+                styles.csvBtn,
+                {
+                  backgroundColor: theme.surfaceAlt,
+                  borderWidth: 1,
+                  borderColor: theme.border,
+                },
+                (pressed || csvBusy !== null) && { opacity: 0.8 },
+              ]}
+            >
+              {csvBusy === 'export' ? (
+                <ActivityIndicator size="small" color={theme.text} />
+              ) : (
+                <>
+                  <Upload size={15} color={theme.text} strokeWidth={2.2} />
+                  <Text style={[styles.csvBtnText, { color: theme.text }]}>
+                    Export CSV
+                  </Text>
+                </>
+              )}
+            </Pressable>
+          </View>
+        </View>
+
+        {/* LIVE: Categories Manager */}
         <View
           style={[
             styles.card,
@@ -330,7 +596,7 @@ export default function SettingsScreen() {
           </View>
         </View>
 
-        {/* LIVE (Persisted in SQLite): Appearance */}
+        {/* LIVE: Appearance */}
         <View
           style={[
             styles.card,
@@ -349,7 +615,7 @@ export default function SettingsScreen() {
                 Active: {theme.name} ({theme.mode})
               </Text>
             </View>
-            <DevBadge stage="live" milestone="M1 · Saved" />
+            <DevBadge stage="live" milestone="M1" />
           </View>
 
           <View style={styles.themeRow}>
@@ -388,7 +654,7 @@ export default function SettingsScreen() {
           </View>
         </View>
 
-        {/* LIVE (Persisted in SQLite): Dev Milestone Badges Toggle */}
+        {/* LIVE: Dev Milestone Badges Toggle */}
         <View
           style={[
             styles.card,
@@ -429,7 +695,7 @@ export default function SettingsScreen() {
           </View>
         </View>
 
-        {/* PLANNED DATA & STRETCH MODULES (M4 - M7) */}
+        {/* PLANNED STRETCH MODULES (M5 - M7) */}
         <View
           style={[
             styles.dashedCard,
@@ -440,23 +706,9 @@ export default function SettingsScreen() {
           ]}
         >
           <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
-            UPCOMING DATA &amp; STRETCH MODULES
+            UPCOMING STRETCH MODULES
           </Text>
           <PlannedFeatureRow
-            title="CSV Import & Export"
-            subtitle={`${transactionCount} local txns · 5-year Daily Pocket migration`}
-            milestone="M4"
-            details="Import your 5-year Daily Pocket CSV with column mapping, category auto-creation, and import_hash deduplication, plus full CSV backup export. Schema is already CSV-ready; UI ships in Milestone 4."
-            icon={
-              <FileSpreadsheet
-                size={16}
-                color={theme.plannedText}
-                strokeWidth={1.9}
-              />
-            }
-          />
-          <PlannedFeatureRow
-            showDivider
             title="Voice & Natural Text Entry"
             subtitle='e.g. "spent 50 at target on video game"'
             milestone="M5"
@@ -489,9 +741,9 @@ export default function SettingsScreen() {
 
         <DevAlertBanner
           stage="live"
-          milestone="M0–M3"
-          title="Core MVP Complete"
-          description="Calendar, Quick Add keypad, Monthly Breakdown, Categories, Monthly Cap, and Light/Dark themes are all live on SQLite. Toggle Milestone Status Indicators off above whenever you want a clean daily-driver UI."
+          milestone="M0–M4"
+          title="All Core Features + CSV Migration Live"
+          description="Pick dailypay-export.csv from Google Drive or Downloads via Import CSV above to migrate your full 6-year history. Tap any month title on Calendar or Budget to jump across years."
         />
       </ScrollView>
 
@@ -511,6 +763,16 @@ export default function SettingsScreen() {
         onDelete={async (id) => {
           await removeCategory(id);
         }}
+      />
+
+      <CsvImportModal
+        key={csvModalOpen ? csvFileName : 'csv-closed'}
+        visible={csvModalOpen}
+        fileName={csvFileName}
+        parsed={csvParsed}
+        existingCategories={categories}
+        onClose={() => setCsvModalOpen(false)}
+        onConfirmImport={importCsvBatch}
       />
     </>
   );
@@ -600,6 +862,49 @@ const styles = StyleSheet.create({
   savedHint: {
     fontSize: 12,
     fontWeight: '600',
+  },
+  scopeRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  scopePill: {
+    flex: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: RADII.pill,
+    alignItems: 'center',
+  },
+  scopeText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  resetOverrideBtn: {
+    paddingTop: 2,
+  },
+  resetOverrideText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  csvHint: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  csvBtnRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  csvBtn: {
+    flex: 1,
+    height: 44,
+    borderRadius: RADII.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  csvBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
   },
   addCatBtn: {
     flexDirection: 'row',

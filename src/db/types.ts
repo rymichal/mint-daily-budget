@@ -41,6 +41,8 @@ export interface Transaction {
   date: string; // YYYY-MM-DD (local date)
   merchant: string | null;
   note: string;
+  paymentMethod: string | null;
+  excludeFromBudget: boolean;
   source: TransactionSource;
   status: TransactionStatus;
   importHash: string | null;

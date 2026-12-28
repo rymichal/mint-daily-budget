@@ -7,6 +7,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -74,6 +75,9 @@ export function QuickAddModal() {
     () => editing?.date ?? quickAdd.presetDate ?? todayYMD
   );
   const [note, setNote] = useState<string>(() => editing?.note ?? '');
+  const [excludeFromBudget, setExcludeFromBudget] = useState<boolean>(
+    () => editing?.excludeFromBudget ?? false
+  );
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [pickerYear, setPickerYear] = useState<number>(
     () => parseYMD(editing?.date ?? quickAdd.presetDate ?? todayYMD).year
@@ -129,6 +133,7 @@ export function QuickAddModal() {
           categoryId: resolvedCategoryId,
           date: dateYMD,
           note,
+          excludeFromBudget,
         });
       } else {
         await addTransaction({
@@ -136,6 +141,7 @@ export function QuickAddModal() {
           categoryId: resolvedCategoryId,
           date: dateYMD,
           note,
+          excludeFromBudget,
         });
       }
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -463,6 +469,39 @@ export function QuickAddModal() {
               ]}
             />
 
+            {/* Exclude from Monthly Budget Toggle */}
+            <View
+              style={[
+                styles.excludeRow,
+                {
+                  backgroundColor: excludeFromBudget
+                    ? theme.warnSoft
+                    : theme.surface,
+                  borderColor: excludeFromBudget
+                    ? theme.warn
+                    : theme.border,
+                },
+              ]}
+            >
+              <View style={styles.excludeCopy}>
+                <Text style={[styles.excludeTitle, { color: theme.text }]}>
+                  Exclude from monthly budget
+                </Text>
+                <Text style={[styles.excludeSub, { color: theme.textMuted }]}>
+                  Saved in history, won&apos;t count against cap
+                </Text>
+              </View>
+              <Switch
+                value={excludeFromBudget}
+                onValueChange={(val) => {
+                  void Haptics.selectionAsync();
+                  setExcludeFromBudget(val);
+                }}
+                trackColor={{ false: theme.track, true: theme.warn }}
+                thumbColor={theme.surface}
+              />
+            </View>
+
             {/* Tactile Pill Numeric Keypad */}
             <View style={styles.keypad}>
               {KEYPAD_ROWS.map((row, rowIdx) => (
@@ -677,6 +716,27 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 11,
     fontSize: 13,
+  },
+  excludeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    borderWidth: 1,
+    borderRadius: RADII.md,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  excludeCopy: {
+    flex: 1,
+    gap: 1,
+  },
+  excludeTitle: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  excludeSub: {
+    fontSize: 11,
   },
   keypad: {
     gap: 8,

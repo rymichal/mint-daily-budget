@@ -27,6 +27,8 @@ interface TransactionRow {
   date: string;
   merchant: string | null;
   note: string;
+  payment_method: string | null;
+  exclude_from_budget: number;
   source: string;
   status: string;
   import_hash: string | null;
@@ -62,6 +64,8 @@ function mapTransaction(row: TransactionRow): Transaction {
     date: row.date,
     merchant: row.merchant,
     note: row.note,
+    paymentMethod: row.payment_method ?? null,
+    excludeFromBudget: row.exclude_from_budget === 1,
     source: row.source as TransactionSource,
     status: row.status as TransactionStatus,
     importHash: row.import_hash,
@@ -203,7 +207,6 @@ export async function archiveCategory(
   db: SQLiteDatabase,
   id: string
 ): Promise<void> {
-  // Archive instead of hard-deleting so historical transactions keep valid FK references.
   await db.runAsync(
     'UPDATE categories SET is_archived = 1, updated_at = ? WHERE id = ?',
     Date.now(),
@@ -244,8 +247,15 @@ export async function setMonthlyBudget(
   );
 }
 
+export async function clearMonthlyBudget(
+  db: SQLiteDatabase,
+  month: string
+): Promise<void> {
+  await db.runAsync('DELETE FROM monthly_budgets WHERE month = ?', month);
+}
+
 // ============================================================
-// TRANSACTIONS (Ready for Milestone 2 & CSV Migration in M4)
+// TRANSACTIONS & CSV BULK IMPORT/EXPORT
 // ============================================================
 export async function listTransactionsForMonth(
   db: SQLiteDatabase,
@@ -262,6 +272,18 @@ export async function listTransactionsForMonth(
   return rows.map(mapTransaction);
 }
 
+export async function listAllConfirmedTransactions(
+  db: SQLiteDatabase
+): Promise<Transaction[]> {
+  const rows = await db.getAllAsync<TransactionRow>(
+    `SELECT * FROM transactions
+     WHERE deleted_at IS NULL
+       AND status = 'confirmed'
+     ORDER BY date ASC, updated_at ASC`
+  );
+  return rows.map(mapTransaction);
+}
+
 export async function countAllTransactions(
   db: SQLiteDatabase
 ): Promise<number> {
@@ -269,6 +291,15 @@ export async function countAllTransactions(
     `SELECT COUNT(*) AS cnt FROM transactions WHERE deleted_at IS NULL AND status = 'confirmed'`
   );
   return row?.cnt ?? 0;
+}
+
+export async function getExistingImportHashes(
+  db: SQLiteDatabase
+): Promise<Set<string>> {
+  const rows = await db.getAllAsync<{ import_hash: string }>(
+    'SELECT import_hash FROM transactions WHERE import_hash IS NOT NULL'
+  );
+  return new Set(rows.map((r) => r.import_hash));
 }
 
 export async function createTransaction(
@@ -279,6 +310,8 @@ export async function createTransaction(
     date: string;
     merchant?: string | null;
     note?: string;
+    paymentMethod?: string | null;
+    excludeFromBudget?: boolean;
     source?: TransactionSource;
     status?: TransactionStatus;
     importHash?: string | null;
@@ -287,19 +320,22 @@ export async function createTransaction(
   const id = generateId('txn');
   const updatedAt = Date.now();
   const note = (input.note ?? '').trim();
+  const excludeFromBudget = Boolean(input.excludeFromBudget);
   const source = input.source ?? 'manual';
   const status = input.status ?? 'confirmed';
 
   await db.runAsync(
     `INSERT INTO transactions
-      (id, amount_cents, category_id, date, merchant, note, source, status, import_hash, sheets_synced_at, updated_at, deleted_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+      (id, amount_cents, category_id, date, merchant, note, payment_method, exclude_from_budget, source, status, import_hash, sheets_synced_at, updated_at, deleted_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
     id,
     input.amountCents,
     input.categoryId,
     input.date,
     input.merchant ?? null,
     note,
+    input.paymentMethod ?? null,
+    excludeFromBudget ? 1 : 0,
     source,
     status,
     input.importHash ?? null,
@@ -313,6 +349,8 @@ export async function createTransaction(
     date: input.date,
     merchant: input.merchant ?? null,
     note,
+    paymentMethod: input.paymentMethod ?? null,
+    excludeFromBudget,
     source,
     status,
     importHash: input.importHash ?? null,
@@ -330,16 +368,18 @@ export async function updateTransaction(
     categoryId: string;
     date: string;
     note?: string;
+    excludeFromBudget?: boolean;
   }
 ): Promise<void> {
   await db.runAsync(
     `UPDATE transactions
-     SET amount_cents = ?, category_id = ?, date = ?, note = ?, updated_at = ?
+     SET amount_cents = ?, category_id = ?, date = ?, note = ?, exclude_from_budget = ?, updated_at = ?
      WHERE id = ?`,
     input.amountCents,
     input.categoryId,
     input.date,
     (input.note ?? '').trim(),
+    input.excludeFromBudget ? 1 : 0,
     Date.now(),
     id
   );
@@ -356,4 +396,94 @@ export async function softDeleteTransaction(
     now,
     id
   );
+}
+
+export interface BulkImportCategoryInput {
+  id: string;
+  name: string;
+  icon: CategoryIconKey;
+  colorLight: string;
+  colorDark: string;
+}
+
+export interface BulkImportRowInput {
+  amountCents: number;
+  categoryId: string;
+  date: string;
+  note: string;
+  paymentMethod: string | null;
+  excludeFromBudget?: boolean;
+  importHash: string;
+}
+
+export async function bulkImportCsvTransactions(
+  db: SQLiteDatabase,
+  input: {
+    newCategories: BulkImportCategoryInput[];
+    rows: BulkImportRowInput[];
+  }
+): Promise<{ insertedCount: number; skippedCount: number }> {
+  const now = Date.now();
+  let insertedCount = 0;
+  let skippedCount = 0;
+
+  await db.withTransactionAsync(async () => {
+    if (input.newCategories.length > 0) {
+      const maxRow = await db.getFirstAsync<{ max_order: number | null }>(
+        'SELECT MAX(sort_order) AS max_order FROM categories'
+      );
+      let nextOrder = (maxRow?.max_order ?? -1) + 1;
+      const catStmt = await db.prepareAsync(
+        `INSERT OR IGNORE INTO categories
+          (id, name, icon, color_light, color_dark, sort_order, is_archived, updated_at)
+         VALUES ($id, $name, $icon, $colorLight, $colorDark, $sortOrder, 0, $updatedAt)`
+      );
+      try {
+        for (const cat of input.newCategories) {
+          await catStmt.executeAsync({
+            $id: cat.id,
+            $name: cat.name.trim(),
+            $icon: cat.icon,
+            $colorLight: cat.colorLight,
+            $colorDark: cat.colorDark,
+            $sortOrder: nextOrder++,
+            $updatedAt: now,
+          });
+        }
+      } finally {
+        await catStmt.finalizeAsync();
+      }
+    }
+
+    const txnStmt = await db.prepareAsync(
+      `INSERT OR IGNORE INTO transactions
+        (id, amount_cents, category_id, date, merchant, note, payment_method, exclude_from_budget, source, status, import_hash, sheets_synced_at, updated_at, deleted_at)
+       VALUES ($id, $amountCents, $categoryId, $date, NULL, $note, $paymentMethod, $excludeFromBudget, 'csv_import', 'confirmed', $importHash, NULL, $updatedAt, NULL)`
+    );
+    try {
+      for (let i = 0; i < input.rows.length; i++) {
+        const row = input.rows[i];
+        const res = await txnStmt.executeAsync({
+          $id: `${generateId('csv')}_${i}`,
+          $amountCents: row.amountCents,
+          $categoryId: row.categoryId,
+          $date: row.date,
+          $note: row.note,
+          $paymentMethod: row.paymentMethod,
+          $excludeFromBudget: row.excludeFromBudget ? 1 : 0,
+          $importHash: row.importHash,
+          $updatedAt: now,
+        });
+        if (res.changes > 0) {
+          insertedCount += 1;
+        } else {
+          skippedCount += 1;
+        }
+      }
+    } finally {
+      await txnStmt.finalizeAsync();
+    }
+  });
+
+  return { insertedCount, skippedCount };
 }

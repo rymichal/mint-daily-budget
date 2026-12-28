@@ -6,6 +6,7 @@ export interface BudgetTransactionLike {
   amountCents: number;
   categoryId: string;
   date: string;
+  excludeFromBudget?: boolean;
 }
 
 export interface CategoryTotal {
@@ -17,6 +18,8 @@ export interface CategoryTotal {
 export interface MonthStats {
   monthKey: string;
   spentCents: number;
+  excludedCents: number;
+  excludedCount: number;
   budgetCents: number;
   remainingCents: number;
   pctUsed: number;
@@ -31,6 +34,7 @@ export interface MonthStats {
   avgDailySpentCents: number;
   paceDiffCents: number;
   byDay: Record<string, number>;
+  byDayExcluded: Record<string, number>;
   byCategory: CategoryTotal[];
 }
 
@@ -70,27 +74,18 @@ export function parseDollarsToCents(input: string): number | null {
 
 /**
  * Resolves the active monthly budget cap for a given YYYY-MM month.
- * Uses exact match if configured; otherwise falls back to the latest
- * prior configured month, or DEFAULT_MONTHLY_BUDGET_CENTS if none exist.
+ * Uses an explicit per-month override when present; otherwise falls back to
+ * the user's configured default monthly cap (`defaultBudgetCents`).
  */
 export function resolveBudgetForMonth(
   budgetsByMonth: Record<string, number>,
   monthKey: string,
-  fallbackCents: number = DEFAULT_MONTHLY_BUDGET_CENTS
+  defaultBudgetCents: number = DEFAULT_MONTHLY_BUDGET_CENTS
 ): number {
   if (budgetsByMonth[monthKey] !== undefined) {
     return budgetsByMonth[monthKey];
   }
-  const sortedKeys = Object.keys(budgetsByMonth).sort();
-  let latestPrior: number | null = null;
-  for (const key of sortedKeys) {
-    if (key <= monthKey) {
-      latestPrior = budgetsByMonth[key];
-    } else {
-      break;
-    }
-  }
-  return latestPrior ?? fallbackCents;
+  return defaultBudgetCents;
 }
 
 export function computeMonthStats(
@@ -104,7 +99,36 @@ export function computeMonthStats(
   const prefix = `${monthKey}-`;
   const monthTxns = transactions.filter((t) => t.date.startsWith(prefix));
 
-  const spentCents = monthTxns.reduce((sum, t) => sum + t.amountCents, 0);
+  let spentCents = 0;
+  let excludedCents = 0;
+  let excludedCount = 0;
+  const byDay: Record<string, number> = {};
+  const byDayExcluded: Record<string, number> = {};
+  const catMap: Record<string, CategoryTotal> = {};
+
+  for (const t of monthTxns) {
+    if (t.excludeFromBudget) {
+      excludedCents += t.amountCents;
+      excludedCount += 1;
+      byDayExcluded[t.date] = (byDayExcluded[t.date] ?? 0) + t.amountCents;
+      continue;
+    }
+
+    spentCents += t.amountCents;
+    byDay[t.date] = (byDay[t.date] ?? 0) + t.amountCents;
+    const entry = catMap[t.categoryId];
+    if (entry) {
+      entry.totalCents += t.amountCents;
+      entry.count += 1;
+    } else {
+      catMap[t.categoryId] = {
+        categoryId: t.categoryId,
+        totalCents: t.amountCents,
+        count: 1,
+      };
+    }
+  }
+
   const remainingCents = budgetCents - spentCents;
   const totalDays = daysInMonth(year, month);
   const pctUsed = budgetCents > 0 ? (spentCents / budgetCents) * 100 : 0;
@@ -134,24 +158,6 @@ export function computeMonthStats(
   const expectedByNow = Math.round((budgetCents / totalDays) * elapsedDays);
   const paceDiffCents = expectedByNow - spentCents;
 
-  const byDay: Record<string, number> = {};
-  const catMap: Record<string, CategoryTotal> = {};
-
-  for (const t of monthTxns) {
-    byDay[t.date] = (byDay[t.date] ?? 0) + t.amountCents;
-    const entry = catMap[t.categoryId];
-    if (entry) {
-      entry.totalCents += t.amountCents;
-      entry.count += 1;
-    } else {
-      catMap[t.categoryId] = {
-        categoryId: t.categoryId,
-        totalCents: t.amountCents,
-        count: 1,
-      };
-    }
-  }
-
   const byCategory = Object.values(catMap).sort(
     (a, b) => b.totalCents - a.totalCents
   );
@@ -159,6 +165,8 @@ export function computeMonthStats(
   return {
     monthKey,
     spentCents,
+    excludedCents,
+    excludedCount,
     budgetCents,
     remainingCents,
     pctUsed,
@@ -173,6 +181,7 @@ export function computeMonthStats(
     avgDailySpentCents,
     paceDiffCents,
     byDay,
+    byDayExcluded,
     byCategory,
   };
 }

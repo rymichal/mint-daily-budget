@@ -11,6 +11,7 @@ import {
 } from 'lucide-react-native';
 import { CategoryIcon, getCategoryColor } from '../../components/CategoryIcons';
 import { DevBadge } from '../../components/DevStatus';
+import { MonthJumpModal } from '../../components/MonthJumpModal';
 import { useBudgetData } from '../../db/BudgetDataContext';
 import { useTheme } from '../../theme/ThemeContext';
 import { RADII } from '../../theme/tokens';
@@ -33,8 +34,10 @@ export default function BudgetScreen() {
     allCategoriesById,
     monthTransactions,
     getBudgetForMonth,
+    setViewYearMonth,
     goToPrevMonth,
     goToNextMonth,
+    jumpToToday,
     openQuickAdd,
     openEditTransaction,
   } = useBudgetData();
@@ -42,6 +45,7 @@ export default function BudgetScreen() {
   const [expandedCategoryId, setExpandedCategoryId] = useState<string | null>(
     null
   );
+  const [jumpOpen, setJumpOpen] = useState(false);
 
   const todayYMD = useMemo(() => getTodayYMD(), []);
   const monthKey = formatYM(viewYear, viewMonth);
@@ -62,11 +66,17 @@ export default function BudgetScreen() {
   const txnsByCategory = useMemo(() => {
     const map: Record<string, typeof monthTransactions> = {};
     for (const t of monthTransactions) {
+      if (t.excludeFromBudget) continue;
       if (!map[t.categoryId]) map[t.categoryId] = [];
       map[t.categoryId].push(t);
     }
     return map;
   }, [monthTransactions]);
+
+  const excludedTxns = useMemo(
+    () => monthTransactions.filter((t) => t.excludeFromBudget),
+    [monthTransactions]
+  );
 
   const paceMeta = useMemo(() => {
     if (stats.isFutureMonth) {
@@ -111,12 +121,21 @@ export default function BudgetScreen() {
     >
       {/* Editorial Header */}
       <View style={styles.header}>
-        <Text style={[styles.title, { color: theme.text }]}>
-          {MONTH_NAMES[viewMonth - 1]}{' '}
-          <Text style={[styles.subtitle, { color: theme.textMuted }]}>
-            Budget
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync();
+            setJumpOpen(true);
+          }}
+          style={styles.titleRow}
+        >
+          <Text style={[styles.title, { color: theme.text }]}>
+            {MONTH_NAMES[viewMonth - 1]}{' '}
+            <Text style={[styles.subtitle, { color: theme.textMuted }]}>
+              {viewYear}
+            </Text>
           </Text>
-        </Text>
+          <ChevronDown size={16} color={theme.textMuted} strokeWidth={2} />
+        </Pressable>
         <View style={styles.headerRight}>
           <DevBadge stage="live" milestone="MVP" />
           <Pressable
@@ -445,6 +464,79 @@ export default function BudgetScreen() {
           </View>
         )}
       </View>
+
+      {/* Excluded from Monthly Budget Section */}
+      {excludedTxns.length > 0 ? (
+        <View
+          style={[
+            styles.listCard,
+            {
+              backgroundColor: theme.surface,
+              borderColor: theme.cardBorder,
+            },
+          ]}
+        >
+          <View
+            style={[styles.listHeader, { borderBottomColor: theme.border }]}
+          >
+            <Text style={[styles.listHeaderTitle, { color: theme.text }]}>
+              Excluded from Budget ({excludedTxns.length})
+            </Text>
+            <Text style={[styles.excludedTotal, { color: theme.warn }]}>
+              {formatMoney(stats.excludedCents)}
+            </Text>
+          </View>
+          <View style={styles.excludedList}>
+            {excludedTxns.map((txn) => {
+              const cat = allCategoriesById[txn.categoryId];
+              const catName = cat?.name ?? 'Other';
+              return (
+                <Pressable
+                  key={txn.id}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    openEditTransaction(txn);
+                  }}
+                  style={({ pressed }) => [
+                    styles.drillRow,
+                    { backgroundColor: theme.bg },
+                    pressed && { opacity: 0.72 },
+                  ]}
+                >
+                  <Text
+                    style={[styles.drillNote, { color: theme.textSec }]}
+                    numberOfLines={1}
+                  >
+                    {txn.note || catName}{' '}
+                    <Text style={{ color: theme.textMuted }}>
+                      · {catName} · {txn.date.slice(5)}
+                    </Text>
+                  </Text>
+                  <Text style={[styles.drillAmt, { color: theme.textMuted }]}>
+                    {formatMoney(txn.amountCents)}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+
+      <MonthJumpModal
+        key={jumpOpen ? `${viewYear}-${viewMonth}` : 'closed'}
+        visible={jumpOpen}
+        currentYear={viewYear}
+        currentMonth={viewMonth}
+        onClose={() => setJumpOpen(false)}
+        onSelect={(y, m) => {
+          setExpandedCategoryId(null);
+          setViewYearMonth(y, m);
+        }}
+        onJumpToday={() => {
+          setExpandedCategoryId(null);
+          jumpToToday();
+        }}
+      />
     </ScrollView>
   );
 }
@@ -462,6 +554,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingVertical: 4,
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
   title: {
     fontSize: 22,
@@ -673,5 +770,14 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
+  },
+  excludedTotal: {
+    fontSize: 12,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  excludedList: {
+    padding: 12,
+    gap: 6,
   },
 });

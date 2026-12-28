@@ -7,7 +7,10 @@ import React, {
   useState,
 } from 'react';
 import { useSQLiteContext } from 'expo-sqlite';
-import { resolveBudgetForMonth } from '../utils/budget';
+import {
+  DEFAULT_MONTHLY_BUDGET_CENTS,
+  resolveBudgetForMonth,
+} from '../utils/budget';
 import {
   formatYM,
   formatYMD,
@@ -17,18 +20,27 @@ import {
 } from '../utils/dates';
 import {
   archiveCategory,
+  bulkImportCsvTransactions,
+  clearMonthlyBudget,
   countAllTransactions,
   createCategory,
   createTransaction,
+  getAppSetting,
+  getExistingImportHashes,
+  listAllConfirmedTransactions,
   listCategories,
   listMonthlyBudgets,
   listTransactionsForMonth,
   reorderCategories,
+  setAppSetting,
   setMonthlyBudget,
   softDeleteTransaction,
   updateCategory,
   updateTransaction,
+  type BulkImportCategoryInput,
+  type BulkImportRowInput,
 } from './repository';
+import { serializeTransactionsToCsv } from '../utils/csv';
 import type { Category, CategoryIconKey, Transaction } from './types';
 
 export interface QuickAddState {
@@ -44,16 +56,21 @@ interface BudgetDataContextValue {
   selectedDate: string;
   categories: Category[];
   allCategoriesById: Record<string, Category>;
+  defaultBudgetCents: number;
   budgetsByMonth: Record<string, number>;
   monthTransactions: Transaction[];
   transactionCount: number;
   quickAdd: QuickAddState;
   setSelectedDate: (ymd: string) => void;
+  setViewYearMonth: (year: number, month: number) => void;
   goToPrevMonth: () => void;
   goToNextMonth: () => void;
   jumpToToday: () => void;
   getBudgetForMonth: (monthKey: string) => number;
+  hasCustomBudgetForMonth: (monthKey: string) => boolean;
+  saveDefaultBudget: (budgetCents: number) => Promise<void>;
   saveBudgetForMonth: (monthKey: string, budgetCents: number) => Promise<void>;
+  clearBudgetOverrideForMonth: (monthKey: string) => Promise<void>;
   addCategory: (input: {
     name: string;
     icon: CategoryIconKey;
@@ -76,6 +93,7 @@ interface BudgetDataContextValue {
     categoryId: string;
     date: string;
     note?: string;
+    excludeFromBudget?: boolean;
   }) => Promise<void>;
   editTransaction: (
     id: string,
@@ -84,12 +102,19 @@ interface BudgetDataContextValue {
       categoryId: string;
       date: string;
       note?: string;
+      excludeFromBudget?: boolean;
     }
   ) => Promise<void>;
   deleteTransaction: (id: string) => Promise<void>;
   openQuickAdd: (presetDate?: string) => void;
   openEditTransaction: (txn: Transaction) => void;
   closeQuickAdd: () => void;
+  getImportHashes: () => Promise<Set<string>>;
+  importCsvBatch: (input: {
+    newCategories: BulkImportCategoryInput[];
+    rows: BulkImportRowInput[];
+  }) => Promise<{ insertedCount: number; skippedCount: number }>;
+  exportAllCsvText: () => Promise<{ csvText: string; count: number }>;
   refreshAll: () => Promise<void>;
 }
 
@@ -113,6 +138,9 @@ export function BudgetDataProvider({
   const [allCategoriesById, setAllCategoriesById] = useState<
     Record<string, Category>
   >({});
+  const [defaultBudgetCents, setDefaultBudgetCents] = useState<number>(
+    DEFAULT_MONTHLY_BUDGET_CENTS
+  );
   const [budgetsByMonth, setBudgetsByMonth] = useState<Record<string, number>>(
     {}
   );
@@ -128,13 +156,15 @@ export function BudgetDataProvider({
 
   const loadDataForMonth = useCallback(
     async (monthKey: string) => {
-      const [activeCats, allCats, budgets, txns, txnCount] = await Promise.all([
-        listCategories(db, false),
-        listCategories(db, true),
-        listMonthlyBudgets(db),
-        listTransactionsForMonth(db, monthKey),
-        countAllTransactions(db),
-      ]);
+      const [activeCats, allCats, budgets, txns, txnCount, savedDefault] =
+        await Promise.all([
+          listCategories(db, false),
+          listCategories(db, true),
+          listMonthlyBudgets(db),
+          listTransactionsForMonth(db, monthKey),
+          countAllTransactions(db),
+          getAppSetting(db, 'default_monthly_budget_cents'),
+        ]);
 
       const catMap: Record<string, Category> = {};
       for (const c of allCats) {
@@ -144,8 +174,20 @@ export function BudgetDataProvider({
       for (const b of budgets) {
         budgetMap[b.month] = b.budgetCents;
       }
+      const parsedDefault = Number(savedDefault);
+      const resolvedDefault =
+        Number.isFinite(parsedDefault) && parsedDefault > 0
+          ? Math.round(parsedDefault)
+          : DEFAULT_MONTHLY_BUDGET_CENTS;
 
-      return { activeCats, catMap, budgetMap, txns, txnCount };
+      return {
+        activeCats,
+        catMap,
+        budgetMap,
+        resolvedDefault,
+        txns,
+        txnCount,
+      };
     },
     [db]
   );
@@ -154,6 +196,7 @@ export function BudgetDataProvider({
     const res = await loadDataForMonth(viewMonthKey);
     setCategories(res.activeCats);
     setAllCategoriesById(res.catMap);
+    setDefaultBudgetCents(res.resolvedDefault);
     setBudgetsByMonth(res.budgetMap);
     setMonthTransactions(res.txns);
     setTransactionCount(res.txnCount);
@@ -167,6 +210,7 @@ export function BudgetDataProvider({
       if (!active) return;
       setCategories(res.activeCats);
       setAllCategoriesById(res.catMap);
+      setDefaultBudgetCents(res.resolvedDefault);
       setBudgetsByMonth(res.budgetMap);
       setMonthTransactions(res.txns);
       setTransactionCount(res.txnCount);
@@ -177,18 +221,22 @@ export function BudgetDataProvider({
     };
   }, [loadDataForMonth, viewMonthKey]);
 
-  const navigateMonth = useCallback((delta: number) => {
-    const next = shiftMonth(viewYear, viewMonth, delta);
+  const setViewYearMonth = useCallback((year: number, month: number) => {
     const today = getTodayYMD();
     const todayParsed = parseYMD(today);
-    setViewYear(next.year);
-    setViewMonth(next.month);
-    if (next.year === todayParsed.year && next.month === todayParsed.month) {
+    setViewYear(year);
+    setViewMonth(month);
+    if (year === todayParsed.year && month === todayParsed.month) {
       setSelectedDate(today);
     } else {
-      setSelectedDate(formatYMD(next.year, next.month, 1));
+      setSelectedDate(formatYMD(year, month, 1));
     }
-  }, [viewYear, viewMonth]);
+  }, []);
+
+  const navigateMonth = useCallback((delta: number) => {
+    const next = shiftMonth(viewYear, viewMonth, delta);
+    setViewYearMonth(next.year, next.month);
+  }, [viewYear, viewMonth, setViewYearMonth]);
 
   const goToPrevMonth = useCallback(() => navigateMonth(-1), [navigateMonth]);
   const goToNextMonth = useCallback(() => navigateMonth(1), [navigateMonth]);
@@ -202,14 +250,44 @@ export function BudgetDataProvider({
   }, []);
 
   const getBudgetForMonth = useCallback(
-    (monthKey: string) => resolveBudgetForMonth(budgetsByMonth, monthKey),
+    (monthKey: string) =>
+      resolveBudgetForMonth(budgetsByMonth, monthKey, defaultBudgetCents),
+    [budgetsByMonth, defaultBudgetCents]
+  );
+
+  const hasCustomBudgetForMonth = useCallback(
+    (monthKey: string) => budgetsByMonth[monthKey] !== undefined,
     [budgetsByMonth]
+  );
+
+  const saveDefaultBudget = useCallback(
+    async (budgetCents: number) => {
+      await setAppSetting(
+        db,
+        'default_monthly_budget_cents',
+        String(budgetCents)
+      );
+      setDefaultBudgetCents(budgetCents);
+    },
+    [db]
   );
 
   const saveBudgetForMonth = useCallback(
     async (monthKey: string, budgetCents: number) => {
       await setMonthlyBudget(db, monthKey, budgetCents);
       setBudgetsByMonth((prev) => ({ ...prev, [monthKey]: budgetCents }));
+    },
+    [db]
+  );
+
+  const clearBudgetOverrideForMonth = useCallback(
+    async (monthKey: string) => {
+      await clearMonthlyBudget(db, monthKey);
+      setBudgetsByMonth((prev) => {
+        const next = { ...prev };
+        delete next[monthKey];
+        return next;
+      });
     },
     [db]
   );
@@ -273,12 +351,14 @@ export function BudgetDataProvider({
       categoryId: string;
       date: string;
       note?: string;
+      excludeFromBudget?: boolean;
     }) => {
       await createTransaction(db, {
         amountCents: input.amountCents,
         categoryId: input.categoryId,
         date: input.date,
         note: input.note,
+        excludeFromBudget: input.excludeFromBudget,
         source: 'manual',
         status: 'confirmed',
       });
@@ -290,6 +370,7 @@ export function BudgetDataProvider({
       const res = await loadDataForMonth(targetKey);
       setCategories(res.activeCats);
       setAllCategoriesById(res.catMap);
+      setDefaultBudgetCents(res.resolvedDefault);
       setBudgetsByMonth(res.budgetMap);
       setMonthTransactions(res.txns);
       setTransactionCount(res.txnCount);
@@ -305,6 +386,7 @@ export function BudgetDataProvider({
         categoryId: string;
         date: string;
         note?: string;
+        excludeFromBudget?: boolean;
       }
     ) => {
       await updateTransaction(db, id, input);
@@ -316,6 +398,7 @@ export function BudgetDataProvider({
       const res = await loadDataForMonth(targetKey);
       setCategories(res.activeCats);
       setAllCategoriesById(res.catMap);
+      setDefaultBudgetCents(res.resolvedDefault);
       setBudgetsByMonth(res.budgetMap);
       setMonthTransactions(res.txns);
       setTransactionCount(res.txnCount);
@@ -358,6 +441,38 @@ export function BudgetDataProvider({
     }));
   }, []);
 
+  const getImportHashes = useCallback(
+    () => getExistingImportHashes(db),
+    [db]
+  );
+
+  const importCsvBatch = useCallback(
+    async (input: {
+      newCategories: BulkImportCategoryInput[];
+      rows: BulkImportRowInput[];
+    }) => {
+      const result = await bulkImportCsvTransactions(db, input);
+      await refreshAll();
+      return result;
+    },
+    [db, refreshAll]
+  );
+
+  const exportAllCsvText = useCallback(async () => {
+    const [txns, allCats] = await Promise.all([
+      listAllConfirmedTransactions(db),
+      listCategories(db, true),
+    ]);
+    const catMap: Record<string, Category> = {};
+    for (const c of allCats) {
+      catMap[c.id] = c;
+    }
+    return {
+      csvText: serializeTransactionsToCsv(txns, catMap),
+      count: txns.length,
+    };
+  }, [db]);
+
   const value = useMemo<BudgetDataContextValue>(
     () => ({
       ready,
@@ -366,16 +481,21 @@ export function BudgetDataProvider({
       selectedDate,
       categories,
       allCategoriesById,
+      defaultBudgetCents,
       budgetsByMonth,
       monthTransactions,
       transactionCount,
       quickAdd,
       setSelectedDate,
+      setViewYearMonth,
       goToPrevMonth,
       goToNextMonth,
       jumpToToday,
       getBudgetForMonth,
+      hasCustomBudgetForMonth,
+      saveDefaultBudget,
       saveBudgetForMonth,
+      clearBudgetOverrideForMonth,
       addCategory,
       editCategory,
       moveCategory,
@@ -386,6 +506,9 @@ export function BudgetDataProvider({
       openQuickAdd,
       openEditTransaction,
       closeQuickAdd,
+      getImportHashes,
+      importCsvBatch,
+      exportAllCsvText,
       refreshAll,
     }),
     [
@@ -395,15 +518,20 @@ export function BudgetDataProvider({
       selectedDate,
       categories,
       allCategoriesById,
+      defaultBudgetCents,
       budgetsByMonth,
       monthTransactions,
       transactionCount,
       quickAdd,
+      setViewYearMonth,
       goToPrevMonth,
       goToNextMonth,
       jumpToToday,
       getBudgetForMonth,
+      hasCustomBudgetForMonth,
+      saveDefaultBudget,
       saveBudgetForMonth,
+      clearBudgetOverrideForMonth,
       addCategory,
       editCategory,
       moveCategory,
@@ -414,6 +542,9 @@ export function BudgetDataProvider({
       openQuickAdd,
       openEditTransaction,
       closeQuickAdd,
+      getImportHashes,
+      importCsvBatch,
+      exportAllCsvText,
       refreshAll,
     ]
   );

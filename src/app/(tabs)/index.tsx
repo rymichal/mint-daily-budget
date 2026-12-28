@@ -1,10 +1,11 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import { ChevronLeft, ChevronRight, Plus } from 'lucide-react-native';
+import { ChevronDown, ChevronLeft, ChevronRight, Plus } from 'lucide-react-native';
 import { CategoryIcon, getCategoryColor } from '../../components/CategoryIcons';
 import { DevBadge } from '../../components/DevStatus';
+import { MonthJumpModal } from '../../components/MonthJumpModal';
 import { useBudgetData } from '../../db/BudgetDataContext';
 import { useTheme } from '../../theme/ThemeContext';
 import { RADII } from '../../theme/tokens';
@@ -36,6 +37,7 @@ export default function CalendarScreen() {
     monthTransactions,
     getBudgetForMonth,
     setSelectedDate,
+    setViewYearMonth,
     goToPrevMonth,
     goToNextMonth,
     jumpToToday,
@@ -43,6 +45,7 @@ export default function CalendarScreen() {
     openEditTransaction,
   } = useBudgetData();
   const insets = useSafeAreaInsets();
+  const [jumpOpen, setJumpOpen] = useState(false);
 
   const todayYMD = useMemo(() => getTodayYMD(), []);
   const monthKey = formatYM(viewYear, viewMonth);
@@ -74,7 +77,19 @@ export default function CalendarScreen() {
     [monthTransactions, selectedDate]
   );
   const selectedDayTotal = useMemo(
-    () => selectedDayTransactions.reduce((sum, t) => sum + t.amountCents, 0),
+    () =>
+      selectedDayTransactions.reduce(
+        (sum, t) => (t.excludeFromBudget ? sum : sum + t.amountCents),
+        0
+      ),
+    [selectedDayTransactions]
+  );
+  const selectedDayExcludedTotal = useMemo(
+    () =>
+      selectedDayTransactions.reduce(
+        (sum, t) => (t.excludeFromBudget ? sum + t.amountCents : sum),
+        0
+      ),
     [selectedDayTransactions]
   );
 
@@ -114,22 +129,23 @@ export default function CalendarScreen() {
       <View style={styles.header}>
         <Pressable
           onPress={() => {
-            if (!isViewingTodayMonth) {
-              void Haptics.selectionAsync();
-              jumpToToday();
-            }
+            void Haptics.selectionAsync();
+            setJumpOpen(true);
           }}
           style={styles.titleWrap}
         >
-          <Text style={[styles.monthTitle, { color: theme.text }]}>
-            {MONTH_NAMES[viewMonth - 1]}{' '}
-            <Text style={[styles.yearTitle, { color: theme.textMuted }]}>
-              {viewYear}
+          <View style={styles.titleRow}>
+            <Text style={[styles.monthTitle, { color: theme.text }]}>
+              {MONTH_NAMES[viewMonth - 1]}{' '}
+              <Text style={[styles.yearTitle, { color: theme.textMuted }]}>
+                {viewYear}
+              </Text>
             </Text>
-          </Text>
+            <ChevronDown size={16} color={theme.textMuted} strokeWidth={2} />
+          </View>
           {!isViewingTodayMonth ? (
             <Text style={[styles.jumpHint, { color: theme.accent }]}>
-              Tap to jump to today
+              Tap to jump year / today
             </Text>
           ) : null}
         </Pressable>
@@ -250,6 +266,7 @@ export default function CalendarScreen() {
             }
             const dayNum = parseYMD(ymd).day;
             const cents = stats.byDay[ymd] ?? 0;
+            const exclCents = stats.byDayExcluded[ymd] ?? 0;
             const isSel = ymd === selectedDate;
             const isToday = ymd === todayYMD;
 
@@ -272,6 +289,12 @@ export default function CalendarScreen() {
                   ? theme.selSub
                   : theme.textSec
                 : theme.textMuted;
+            const displayAmt =
+              cents > 0
+                ? formatMoney(cents, true)
+                : exclCents > 0
+                  ? `(${formatMoney(exclCents, true)})`
+                  : '·';
 
             return (
               <View key={ymd} style={styles.dayCellWrap}>
@@ -311,12 +334,12 @@ export default function CalendarScreen() {
                       styles.dayAmt,
                       {
                         color: subColor,
-                        opacity: cents > 0 ? 1 : 0.45,
+                        opacity: cents > 0 ? 1 : exclCents > 0 ? 0.72 : 0.45,
                       },
                     ]}
                     numberOfLines={1}
                   >
-                    {cents > 0 ? formatMoney(cents, true) : '·'}
+                    {displayAmt}
                   </Text>
                 </Pressable>
               </View>
@@ -355,6 +378,9 @@ export default function CalendarScreen() {
               ]}
             >
               {formatMoney(selectedDayTotal)}
+              {selectedDayExcludedTotal > 0
+                ? ` (+${formatMoney(selectedDayExcludedTotal, true)} excl)`
+                : ''}
             </Text>
             <Pressable
               onPress={() => {
@@ -421,20 +447,58 @@ export default function CalendarScreen() {
                     </View>
                     <View style={styles.txnCopy}>
                       <Text
-                        style={[styles.txnTitle, { color: theme.text }]}
+                        style={[
+                          styles.txnTitle,
+                          {
+                            color: txn.excludeFromBudget
+                              ? theme.textSec
+                              : theme.text,
+                          },
+                        ]}
                         numberOfLines={1}
                       >
                         {txn.note || catName}
                       </Text>
-                      <Text
-                        style={[styles.txnSub, { color: theme.textMuted }]}
-                        numberOfLines={1}
-                      >
-                        {catName}
-                      </Text>
+                      <View style={styles.txnSubRow}>
+                        <Text
+                          style={[styles.txnSub, { color: theme.textMuted }]}
+                          numberOfLines={1}
+                        >
+                          {catName}
+                        </Text>
+                        {txn.excludeFromBudget ? (
+                          <View
+                            style={[
+                              styles.excludedPill,
+                              { backgroundColor: theme.warnSoft },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.excludedPillText,
+                                { color: theme.warn },
+                              ]}
+                            >
+                              Not in budget
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
                     </View>
                   </View>
-                  <Text style={[styles.txnAmount, { color: theme.text }]}>
+                  <Text
+                    style={[
+                      styles.txnAmount,
+                      {
+                        color: txn.excludeFromBudget
+                          ? theme.textMuted
+                          : theme.text,
+                        textDecorationLine: txn.excludeFromBudget
+                          ? 'line-through'
+                          : 'none',
+                      },
+                    ]}
+                  >
                     {formatMoney(txn.amountCents)}
                   </Text>
                 </Pressable>
@@ -443,6 +507,16 @@ export default function CalendarScreen() {
           </View>
         )}
       </View>
+
+      <MonthJumpModal
+        key={jumpOpen ? `${viewYear}-${viewMonth}` : 'closed'}
+        visible={jumpOpen}
+        currentYear={viewYear}
+        currentMonth={viewMonth}
+        onClose={() => setJumpOpen(false)}
+        onSelect={setViewYearMonth}
+        onJumpToday={jumpToToday}
+      />
     </ScrollView>
   );
 }
@@ -463,6 +537,11 @@ const styles = StyleSheet.create({
   },
   titleWrap: {
     flexShrink: 1,
+  },
+  titleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
   monthTitle: {
     fontSize: 22,
@@ -655,6 +734,20 @@ const styles = StyleSheet.create({
   },
   txnSub: {
     fontSize: 12,
+  },
+  txnSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  excludedPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: RADII.pill,
+  },
+  excludedPillText: {
+    fontSize: 10,
+    fontWeight: '700',
   },
   txnAmount: {
     fontSize: 14,

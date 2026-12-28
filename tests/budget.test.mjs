@@ -51,16 +51,35 @@ test('applyKeypadInput and formatKeypadDisplay handle decimal and length guards'
   assert.equal(applyKeypadInput('5', 'backspace'), '0');
 });
 
-test('resolveBudgetForMonth uses exact match, prior fallback, or default', () => {
-  const budgets = {
-    '2025-01': 200000,
-    '2026-06': 240000,
-    '2026-12': 250000,
+test('resolveBudgetForMonth uses explicit override or global default cap for all months', () => {
+  const overrides = {
+    '2026-11': 180000,
   };
-  assert.equal(resolveBudgetForMonth(budgets, '2026-12'), 250000);
-  assert.equal(resolveBudgetForMonth(budgets, '2026-09'), 240000);
-  assert.equal(resolveBudgetForMonth(budgets, '2027-02'), 250000);
-  assert.equal(resolveBudgetForMonth(budgets, '2024-11', 180000), 180000);
+  assert.equal(resolveBudgetForMonth(overrides, '2026-11', 140000), 180000);
+  // Both past and future months without an override use the global default cap
+  assert.equal(resolveBudgetForMonth(overrides, '2026-09', 140000), 140000);
+  assert.equal(resolveBudgetForMonth(overrides, '2026-12', 140000), 140000);
+  assert.equal(resolveBudgetForMonth({}, '2020-01', 140000), 140000);
+});
+
+test('computeMonthStats excludes not-in-budget items from cap while tracking excluded totals', () => {
+  const txns = [
+    { amountCents: 153400, categoryId: 'cat_dining', date: '2026-11-10' },
+    {
+      amountCents: 54000,
+      categoryId: 'cat_other',
+      date: '2026-11-27',
+      excludeFromBudget: true,
+    },
+  ];
+  const stats = computeMonthStats(2026, 11, txns, 140000, '2026-12-28');
+  assert.equal(stats.spentCents, 153400);
+  assert.equal(stats.excludedCents, 54000);
+  assert.equal(stats.excludedCount, 1);
+  assert.equal(stats.remainingCents, -13400); // -$134.00
+  assert.equal(stats.byDay['2026-11-27'], undefined);
+  assert.equal(stats.byDayExcluded['2026-11-27'], 54000);
+  assert.equal(stats.byCategory.length, 1);
 });
 
 test('computeMonthStats calculates remaining cap, daily safe spend, and edge months', () => {

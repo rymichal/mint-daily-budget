@@ -4,7 +4,7 @@ import { getCurrentMonthKey } from '../utils/dates';
 import type { CategoryIconKey } from './types';
 
 export const DATABASE_NAME = 'mint-daily-budget.db';
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 interface SeedCategory {
   id: string;
@@ -181,6 +181,37 @@ export async function initializeDatabase(db: SQLiteDatabase): Promise<void> {
       await db.runAsync(
         `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('show_dev_badges', 'true')`
       );
+    }
+
+    if (row.user_version < 2) {
+      await db.execAsync(
+        'ALTER TABLE transactions ADD COLUMN payment_method TEXT;'
+      );
+    }
+
+    if (row.user_version < 3) {
+      await db.execAsync(
+        'ALTER TABLE transactions ADD COLUMN exclude_from_budget INTEGER NOT NULL DEFAULT 0;'
+      );
+
+      // Migrate the user's current configured monthly budget to the global default cap
+      const latestBudget = await db.getFirstAsync<{ budget_cents: number }>(
+        'SELECT budget_cents FROM monthly_budgets ORDER BY month DESC LIMIT 1'
+      );
+      const defaultCents =
+        latestBudget?.budget_cents ?? DEFAULT_MONTHLY_BUDGET_CENTS;
+      await db.runAsync(
+        `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('default_monthly_budget_cents', ?)`,
+        String(defaultCents)
+      );
+
+      // If only the single initial seeded month row exists, clear it so the global default governs cleanly
+      const budgetCount = await db.getFirstAsync<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM monthly_budgets'
+      );
+      if ((budgetCount?.cnt ?? 0) <= 1) {
+        await db.runAsync('DELETE FROM monthly_budgets');
+      }
     }
 
     await db.execAsync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);
