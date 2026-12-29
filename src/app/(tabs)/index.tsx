@@ -2,10 +2,17 @@ import React, { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import { ChevronDown, ChevronLeft, ChevronRight, Plus } from 'lucide-react-native';
+import {
+  Bell,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Plus,
+} from 'lucide-react-native';
 import { CategoryIcon, getCategoryColor } from '../../components/CategoryIcons';
 import { DevBadge } from '../../components/DevStatus';
 import { MonthJumpModal } from '../../components/MonthJumpModal';
+import { PendingInboxModal } from '../../components/PendingInboxModal';
 import { useBudgetData } from '../../db/BudgetDataContext';
 import { useTheme } from '../../theme/ThemeContext';
 import { RADII } from '../../theme/tokens';
@@ -35,6 +42,7 @@ export default function CalendarScreen() {
     selectedDate,
     allCategoriesById,
     monthTransactions,
+    pendingTransactions,
     getBudgetForMonth,
     setSelectedDate,
     setViewYearMonth,
@@ -46,6 +54,7 @@ export default function CalendarScreen() {
   } = useBudgetData();
   const insets = useSafeAreaInsets();
   const [jumpOpen, setJumpOpen] = useState(false);
+  const [inboxOpen, setInboxOpen] = useState(false);
 
   const todayYMD = useMemo(() => getTodayYMD(), []);
   const monthKey = formatYM(viewYear, viewMonth);
@@ -188,6 +197,35 @@ export default function CalendarScreen() {
           </Pressable>
         </View>
       </View>
+
+      {/* Pending Auto-Capture Review Banner (M6) */}
+      {pendingTransactions.length > 0 ? (
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync();
+            setInboxOpen(true);
+          }}
+          style={({ pressed }) => [
+            styles.pendingBanner,
+            {
+              backgroundColor: theme.accentSoft,
+              borderColor: theme.accent,
+            },
+            pressed && { opacity: 0.85 },
+          ]}
+        >
+          <View style={styles.pendingBannerLeft}>
+            <Bell size={15} color={theme.accent} strokeWidth={2.2} />
+            <Text style={[styles.pendingBannerText, { color: theme.text }]}>
+              {pendingTransactions.length} pending Venmo/Amex expense
+              {pendingTransactions.length === 1 ? '' : 's'}
+            </Text>
+          </View>
+          <Text style={[styles.pendingBannerAction, { color: theme.accent }]}>
+            Review →
+          </Text>
+        </Pressable>
+      ) : null}
 
       {/* Unified Budget Strip Card */}
       <View
@@ -517,6 +555,11 @@ export default function CalendarScreen() {
         onSelect={setViewYearMonth}
         onJumpToday={jumpToToday}
       />
+
+      <PendingInboxModal
+        visible={inboxOpen}
+        onClose={() => setInboxOpen(false)}
+      />
     </ScrollView>
   );
 }
@@ -574,6 +617,30 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     padding: 14,
     gap: 10,
+  },
+  pendingBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+  },
+  pendingBannerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+  },
+  pendingBannerText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  pendingBannerAction: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   stripTop: {
     flexDirection: 'row',

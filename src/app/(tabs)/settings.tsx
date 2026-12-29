@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -19,15 +20,24 @@ import {
   ArrowUp,
   Bell,
   Download,
+  ExternalLink,
   FolderSync,
   Mic,
   Moon,
   Plus,
+  RefreshCw,
   Sliders,
   Smartphone,
   Sun,
   Upload,
 } from 'lucide-react-native';
+import {
+  AMEX_PACKAGE,
+  isNativeNotificationListenerAvailable,
+  isNotificationPermissionGranted,
+  openNotificationAccessSettings,
+  VENMO_PACKAGE,
+} from '../../../modules/mint-notification-listener';
 import { CategoryEditorModal } from '../../components/CategoryEditorModal';
 import { CategoryIcon, getCategoryColor } from '../../components/CategoryIcons';
 import { CsvImportModal } from '../../components/CsvImportModal';
@@ -36,6 +46,7 @@ import {
   DevBadge,
   PlannedFeatureRow,
 } from '../../components/DevStatus';
+import { PendingInboxModal } from '../../components/PendingInboxModal';
 import { useBudgetData } from '../../db/BudgetDataContext';
 import type { Category } from '../../db/types';
 import { useTheme } from '../../theme/ThemeContext';
@@ -75,6 +86,10 @@ export default function SettingsScreen() {
     viewMonth,
     categories,
     defaultBudgetCents,
+    pendingTransactions,
+    merchantRules,
+    autoCaptureVenmo,
+    autoCaptureAmex,
     transactionCount,
     getBudgetForMonth,
     hasCustomBudgetForMonth,
@@ -85,6 +100,9 @@ export default function SettingsScreen() {
     editCategory,
     moveCategory,
     removeCategory,
+    setAutoCaptureEnabled,
+    syncCapturedNotifications,
+    ingestNotifications,
     getImportHashes,
     importCsvBatch,
     exportAllCsvText,
@@ -110,6 +128,78 @@ export default function SettingsScreen() {
   const [csvModalOpen, setCsvModalOpen] = useState(false);
   const [csvFileName, setCsvFileName] = useState('');
   const [csvParsed, setCsvParsed] = useState<ParsedCsvResult | null>(null);
+
+  // Auto-Capture (M6) state
+  const nativeListenerAvailable = isNativeNotificationListenerAvailable();
+  const [notifAccessGranted, setNotifAccessGranted] = useState<boolean>(() =>
+    isNotificationPermissionGranted()
+  );
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        setNotifAccessGranted(isNotificationPermissionGranted());
+      }
+    });
+    return () => sub.remove();
+  }, []);
+
+  const handleSimulateCapture = async (kind: 'amex' | 'venmo' | 'ignored') => {
+    void Haptics.selectionAsync();
+    const now = Date.now();
+    const sample =
+      kind === 'amex'
+        ? {
+            id: `sim_amex_${now}`,
+            packageName: AMEX_PACKAGE,
+            title: 'American Express',
+            text: "A purchase of $42.18 was made on your Amex card at TRADER JOE'S #114.",
+            postedAt: now,
+          }
+        : kind === 'venmo'
+          ? {
+              id: `sim_venmo_${now}`,
+              packageName: VENMO_PACKAGE,
+              title: 'Venmo',
+              text: 'You paid Alex Chen $28.50 for Ramen dinner',
+              postedAt: now,
+            }
+          : {
+              id: `sim_ign_${now}`,
+              packageName: VENMO_PACKAGE,
+              title: 'Venmo',
+              text: 'Alex Chen paid you $28.50 for Concert tickets',
+              postedAt: now,
+            };
+
+    const { queued, ignored } = await ingestNotifications([sample]);
+    if (queued > 0) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setCaptureNotice(
+        `Queued ${queued} pending expense — tap Review Inbox to approve.`
+      );
+      setInboxOpen(true);
+    } else if (ignored > 0) {
+      setCaptureNotice(
+        'Ignored non-spend notification (incoming Venmo payment).'
+      );
+    }
+    setTimeout(() => setCaptureNotice(null), 3200);
+  };
+
+  const handleManualSyncNotifications = async () => {
+    void Haptics.selectionAsync();
+    setNotifAccessGranted(isNotificationPermissionGranted());
+    const added = await syncCapturedNotifications();
+    setCaptureNotice(
+      added > 0
+        ? `Synced ${added} new captured notification${added === 1 ? '' : 's'}.`
+        : 'No new Venmo/Amex notifications in native queue.'
+    );
+    setTimeout(() => setCaptureNotice(null), 2600);
+  };
 
   const budgetInput =
     budgetDraft ?? (ready ? (displayedCapCents / 100).toFixed(2) : '');
@@ -260,7 +350,7 @@ export default function SettingsScreen() {
       >
         <View style={styles.header}>
           <Text style={[styles.title, { color: theme.text }]}>Settings</Text>
-          <DevBadge stage="live" milestone="M4 Live" />
+          <DevBadge stage="live" milestone="M6 Live" />
         </View>
 
         {/* LIVE: Monthly Budget Cap */}
@@ -695,7 +785,189 @@ export default function SettingsScreen() {
           </View>
         </View>
 
-        {/* PLANNED STRETCH MODULES (M5 - M7) */}
+        {/* LIVE: Venmo & Amex Auto-Capture (M6) */}
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: theme.surface,
+              borderColor: theme.cardBorder,
+            },
+          ]}
+        >
+          <View style={styles.cardHeader}>
+            <View>
+              <Text style={[styles.cardTitle, { color: theme.text }]}>
+                Venmo &amp; Amex Auto-Capture
+              </Text>
+              <Text style={[styles.cardSub, { color: theme.textMuted }]}>
+                {merchantRules.length} merchant rule
+                {merchantRules.length === 1 ? '' : 's'} learned ·{' '}
+                {pendingTransactions.length} pending
+              </Text>
+            </View>
+            <DevBadge
+              stage={nativeListenerAvailable ? 'live' : 'preview'}
+              milestone="M6"
+            />
+          </View>
+
+          {nativeListenerAvailable ? (
+            <View
+              style={[
+                styles.nativeStatusBox,
+                {
+                  backgroundColor: notifAccessGranted
+                    ? theme.goodSoft
+                    : theme.warnSoft,
+                  borderColor: notifAccessGranted ? theme.good : theme.warn,
+                },
+              ]}
+            >
+              <Text style={[styles.nativeStatusTitle, { color: theme.text }]}>
+                Android Notification Access:{' '}
+                {notifAccessGranted ? 'Enabled' : 'Not Enabled'}
+              </Text>
+              <View style={styles.nativeActionRow}>
+                <Pressable
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    openNotificationAccessSettings();
+                  }}
+                  style={[styles.nativeBtn, { backgroundColor: theme.ctaBg }]}
+                >
+                  <ExternalLink
+                    size={13}
+                    color={theme.ctaText}
+                    strokeWidth={2.2}
+                  />
+                  <Text
+                    style={[styles.nativeBtnText, { color: theme.ctaText }]}
+                  >
+                    {notifAccessGranted ? 'Manage Access' : 'Enable Access'}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => void handleManualSyncNotifications()}
+                  style={[
+                    styles.nativeBtn,
+                    { backgroundColor: theme.surfaceAlt },
+                  ]}
+                >
+                  <RefreshCw size={13} color={theme.text} strokeWidth={2.2} />
+                  <Text style={[styles.nativeBtnText, { color: theme.text }]}>
+                    Sync Now
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : (
+            <View
+              style={[
+                styles.nativeStatusBox,
+                {
+                  backgroundColor: theme.warnSoft,
+                  borderColor: theme.warn,
+                },
+              ]}
+            >
+              <Text style={[styles.nativeStatusTitle, { color: theme.text }]}>
+                Running in Expo Go (Simulator Ready)
+              </Text>
+              <Text style={[styles.nativeStatusDesc, { color: theme.textSec }]}>
+                Live Android OS notification capture is wired into our local Kotlin module and activates automatically when installed via Expo Dev Build / EAS APK. Use the simulator below to test the full flow now.
+              </Text>
+            </View>
+          )}
+
+          {/* Source Toggles */}
+          <View>
+            <View style={styles.captureToggleRow}>
+              <Text style={[styles.captureToggleLabel, { color: theme.text }]}>
+                American Express (Amex)
+              </Text>
+              <Switch
+                value={autoCaptureAmex}
+                onValueChange={(val) => {
+                  void Haptics.selectionAsync();
+                  void setAutoCaptureEnabled('amex', val);
+                }}
+                trackColor={{ false: theme.track, true: theme.accent }}
+                thumbColor={theme.surface}
+              />
+            </View>
+            <View
+              style={[
+                styles.captureToggleRow,
+                { borderTopWidth: 1, borderTopColor: theme.border },
+              ]}
+            >
+              <Text style={[styles.captureToggleLabel, { color: theme.text }]}>
+                Venmo (Outgoing Payments)
+              </Text>
+              <Switch
+                value={autoCaptureVenmo}
+                onValueChange={(val) => {
+                  void Haptics.selectionAsync();
+                  void setAutoCaptureEnabled('venmo', val);
+                }}
+                trackColor={{ false: theme.track, true: theme.accent }}
+                thumbColor={theme.surface}
+              />
+            </View>
+          </View>
+
+          {/* Pending Inbox Shortcut + Simulator */}
+          <View style={styles.simRow}>
+            <Pressable
+              onPress={() => void handleSimulateCapture('amex')}
+              style={[styles.simBtn, { backgroundColor: theme.surfaceAlt }]}
+            >
+              <Text style={[styles.simBtnText, { color: theme.text }]}>
+                Test Amex
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void handleSimulateCapture('venmo')}
+              style={[styles.simBtn, { backgroundColor: theme.surfaceAlt }]}
+            >
+              <Text style={[styles.simBtnText, { color: theme.text }]}>
+                Test Venmo
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void handleSimulateCapture('ignored')}
+              style={[styles.simBtn, { backgroundColor: theme.surfaceAlt }]}
+            >
+              <Text style={[styles.simBtnText, { color: theme.textSec }]}>
+                Test Skip
+              </Text>
+            </Pressable>
+          </View>
+
+          {pendingTransactions.length > 0 ? (
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setInboxOpen(true);
+              }}
+              style={[styles.inboxBtn, { backgroundColor: theme.accentSoft }]}
+            >
+              <Bell size={14} color={theme.accent} strokeWidth={2.2} />
+              <Text style={[styles.inboxBtnText, { color: theme.accent }]}>
+                Open Pending Review Inbox ({pendingTransactions.length})
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {captureNotice ? (
+            <Text style={[styles.savedHint, { color: theme.good }]}>
+              {captureNotice}
+            </Text>
+          ) : null}
+        </View>
+
+        {/* PLANNED STRETCH MODULES (M5 & M7) */}
         <View
           style={[
             styles.dashedCard,
@@ -706,22 +978,14 @@ export default function SettingsScreen() {
           ]}
         >
           <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
-            UPCOMING STRETCH MODULES
+            REMAINING STRETCH MODULES
           </Text>
           <PlannedFeatureRow
             title="Voice & Natural Text Entry"
             subtitle='e.g. "spent 50 at target on video game"'
             milestone="M5"
-            details="Type or speak expenses naturally and have a lightweight on-device parser pre-fill the Quick Add confirmation sheet. Ships in Milestone 5."
+            details="Type or speak expenses naturally and have a lightweight on-device parser pre-fill the Quick Add confirmation sheet. Skipped for now; ready whenever you want M5."
             icon={<Mic size={16} color={theme.plannedText} strokeWidth={1.9} />}
-          />
-          <PlannedFeatureRow
-            showDivider
-            title="Venmo & Amex Auto-Capture"
-            subtitle="Android notification listener + review inbox"
-            milestone="M6"
-            details="Watch Venmo and Amex spending notifications locally on Android and queue them in a 1-tap Pending Review inbox. Ships in Milestone 6."
-            icon={<Bell size={16} color={theme.plannedText} strokeWidth={1.9} />}
           />
           <PlannedFeatureRow
             showDivider
@@ -741,9 +1005,9 @@ export default function SettingsScreen() {
 
         <DevAlertBanner
           stage="live"
-          milestone="M0–M4"
-          title="All Core Features + CSV Migration Live"
-          description="Pick dailypay-export.csv from Google Drive or Downloads via Import CSV above to migrate your full 6-year history. Tap any month title on Calendar or Budget to jump across years."
+          milestone="M0–M4 + M6"
+          title="Auto-Capture Pipeline Ready"
+          description="Test Venmo/Amex parsing and merchant learning right here in Expo Go, or run an EAS Android APK build (eas.json configured) to enable live background OS notification capture."
         />
       </ScrollView>
 
@@ -773,6 +1037,11 @@ export default function SettingsScreen() {
         existingCategories={categories}
         onClose={() => setCsvModalOpen(false)}
         onConfirmImport={importCsvBatch}
+      />
+
+      <PendingInboxModal
+        visible={inboxOpen}
+        onClose={() => setInboxOpen(false)}
       />
     </>
   );
@@ -1011,5 +1280,72 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: 0.9,
     marginBottom: 4,
+  },
+  nativeStatusBox: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+  },
+  nativeStatusTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  nativeStatusDesc: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  nativeActionRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  nativeBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 9,
+    borderRadius: RADII.md,
+  },
+  nativeBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  captureToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 8,
+  },
+  captureToggleLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  simRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  simBtn: {
+    flex: 1,
+    paddingVertical: 9,
+    borderRadius: RADII.md,
+    alignItems: 'center',
+  },
+  simBtnText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  inboxBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingVertical: 11,
+    borderRadius: RADII.md,
+  },
+  inboxBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
 });

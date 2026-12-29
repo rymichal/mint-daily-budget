@@ -33,6 +33,12 @@ yarn-error.*
 # local env files
 .env*.local
 
+# personal budget data (never commit)
+*.csv
+*.db
+*.db-shm
+*.db-wal
+
 # typescript
 *.tsbuildinfo
 

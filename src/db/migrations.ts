@@ -4,7 +4,7 @@ import { getCurrentMonthKey } from '../utils/dates';
 import type { CategoryIconKey } from './types';
 
 export const DATABASE_NAME = 'mint-daily-budget.db';
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 interface SeedCategory {
   id: string;
@@ -212,6 +212,24 @@ export async function initializeDatabase(db: SQLiteDatabase): Promise<void> {
       if ((budgetCount?.cnt ?? 0) <= 1) {
         await db.runAsync('DELETE FROM monthly_budgets');
       }
+    }
+
+    if (row.user_version < 4) {
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS merchant_rules (
+          pattern TEXT PRIMARY KEY NOT NULL,
+          category_id TEXT NOT NULL,
+          hit_count INTEGER NOT NULL DEFAULT 1,
+          updated_at INTEGER NOT NULL,
+          FOREIGN KEY (category_id) REFERENCES categories(id)
+        );
+      `);
+      await db.runAsync(
+        `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('auto_capture_venmo', 'true')`
+      );
+      await db.runAsync(
+        `INSERT OR IGNORE INTO app_settings (key, value) VALUES ('auto_capture_amex', 'true')`
+      );
     }
 
     await db.execAsync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);

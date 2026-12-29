@@ -3,6 +3,7 @@ import { generateId } from '../utils/budget';
 import type {
   Category,
   CategoryIconKey,
+  MerchantRule,
   MonthlyBudget,
   Transaction,
   TransactionSource,
@@ -369,8 +370,25 @@ export async function updateTransaction(
     date: string;
     note?: string;
     excludeFromBudget?: boolean;
+    status?: TransactionStatus;
   }
 ): Promise<void> {
+  if (input.status) {
+    await db.runAsync(
+      `UPDATE transactions
+       SET amount_cents = ?, category_id = ?, date = ?, note = ?, exclude_from_budget = ?, status = ?, updated_at = ?
+       WHERE id = ?`,
+      input.amountCents,
+      input.categoryId,
+      input.date,
+      (input.note ?? '').trim(),
+      input.excludeFromBudget ? 1 : 0,
+      input.status,
+      Date.now(),
+      id
+    );
+    return;
+  }
   await db.runAsync(
     `UPDATE transactions
      SET amount_cents = ?, category_id = ?, date = ?, note = ?, exclude_from_budget = ?, updated_at = ?
@@ -486,4 +504,130 @@ export async function bulkImportCsvTransactions(
   });
 
   return { insertedCount, skippedCount };
+}
+
+// ============================================================
+// PENDING NOTIFICATION INBOX & MERCHANT RULES (M6)
+// ============================================================
+export async function listPendingTransactions(
+  db: SQLiteDatabase
+): Promise<Transaction[]> {
+  const rows = await db.getAllAsync<TransactionRow>(
+    `SELECT * FROM transactions
+     WHERE deleted_at IS NULL
+       AND status = 'pending_review'
+     ORDER BY updated_at DESC`
+  );
+  return rows.map(mapTransaction);
+}
+
+export async function listMerchantRules(
+  db: SQLiteDatabase
+): Promise<MerchantRule[]> {
+  const rows = await db.getAllAsync<{
+    pattern: string;
+    category_id: string;
+    hit_count: number;
+    updated_at: number;
+  }>('SELECT * FROM merchant_rules ORDER BY hit_count DESC, updated_at DESC');
+  return rows.map((r) => ({
+    pattern: r.pattern,
+    categoryId: r.category_id,
+    hitCount: r.hit_count,
+    updatedAt: r.updated_at,
+  }));
+}
+
+export async function upsertMerchantRule(
+  db: SQLiteDatabase,
+  rawMerchant: string,
+  categoryId: string
+): Promise<void> {
+  const pattern = rawMerchant.trim().toLowerCase();
+  if (!pattern) return;
+  await db.runAsync(
+    `INSERT INTO merchant_rules (pattern, category_id, hit_count, updated_at)
+     VALUES (?, ?, 1, ?)
+     ON CONFLICT(pattern) DO UPDATE SET
+       category_id = excluded.category_id,
+       hit_count = merchant_rules.hit_count + 1,
+       updated_at = excluded.updated_at`,
+    pattern,
+    categoryId,
+    Date.now()
+  );
+}
+
+export interface PendingNotificationInsert {
+  amountCents: number;
+  categoryId: string;
+  date: string;
+  merchant: string | null;
+  note: string;
+  paymentMethod: string;
+  importHash: string;
+}
+
+export async function insertPendingNotifications(
+  db: SQLiteDatabase,
+  items: PendingNotificationInsert[]
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const now = Date.now();
+  let inserted = 0;
+
+  await db.withTransactionAsync(async () => {
+    const stmt = await db.prepareAsync(
+      `INSERT OR IGNORE INTO transactions
+        (id, amount_cents, category_id, date, merchant, note, payment_method, exclude_from_budget, source, status, import_hash, sheets_synced_at, updated_at, deleted_at)
+       VALUES ($id, $amountCents, $categoryId, $date, $merchant, $note, $paymentMethod, 0, 'notification', 'pending_review', $importHash, NULL, $updatedAt, NULL)`
+    );
+    try {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const res = await stmt.executeAsync({
+          $id: `${generateId('ntf')}_${i}`,
+          $amountCents: item.amountCents,
+          $categoryId: item.categoryId,
+          $date: item.date,
+          $merchant: item.merchant,
+          $note: item.note,
+          $paymentMethod: item.paymentMethod,
+          $importHash: item.importHash,
+          $updatedAt: now,
+        });
+        if (res.changes > 0) inserted += 1;
+      }
+    } finally {
+      await stmt.finalizeAsync();
+    }
+  });
+
+  return inserted;
+}
+
+export async function approvePendingTransaction(
+  db: SQLiteDatabase,
+  id: string,
+  categoryId?: string
+): Promise<void> {
+  const existing = await db.getFirstAsync<TransactionRow>(
+    'SELECT * FROM transactions WHERE id = ?',
+    id
+  );
+  if (!existing) return;
+
+  const finalCategoryId = categoryId ?? existing.category_id;
+  await db.runAsync(
+    `UPDATE transactions
+     SET status = 'confirmed', category_id = ?, updated_at = ?
+     WHERE id = ?`,
+    finalCategoryId,
+    Date.now(),
+    id
+  );
+
+  if (existing.merchant) {
+    await upsertMerchantRule(db, existing.merchant, finalCategoryId);
+  }
 }

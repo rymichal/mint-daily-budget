@@ -56,3 +56,10 @@ export interface MonthlyBudget {
   budgetCents: number;
   updatedAt: number;
 }
+
+export interface MerchantRule {
+  pattern: string; // normalized lowercase merchant key
+  categoryId: string;
+  hitCount: number;
+  updatedAt: number;
+}

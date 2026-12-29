@@ -6,11 +6,24 @@ import React, {
   useMemo,
   useState,
 } from 'react';
+import { AppState } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
+import {
+  AMEX_PACKAGE,
+  drainCapturedNotifications,
+  setEnabledCapturePackages,
+  subscribeToCapturedNotifications,
+  VENMO_PACKAGE,
+  type CapturedNotification,
+} from '../../modules/mint-notification-listener';
 import {
   DEFAULT_MONTHLY_BUDGET_CENTS,
   resolveBudgetForMonth,
 } from '../utils/budget';
+import {
+  parseSpendNotification,
+  suggestCategoryIdForNotification,
+} from '../utils/notificationParser';
 import {
   formatYM,
   formatYMD,
@@ -19,6 +32,7 @@ import {
   shiftMonth,
 } from '../utils/dates';
 import {
+  approvePendingTransaction,
   archiveCategory,
   bulkImportCsvTransactions,
   clearMonthlyBudget,
@@ -27,9 +41,12 @@ import {
   createTransaction,
   getAppSetting,
   getExistingImportHashes,
+  insertPendingNotifications,
   listAllConfirmedTransactions,
   listCategories,
+  listMerchantRules,
   listMonthlyBudgets,
+  listPendingTransactions,
   listTransactionsForMonth,
   reorderCategories,
   setAppSetting,
@@ -37,11 +54,18 @@ import {
   softDeleteTransaction,
   updateCategory,
   updateTransaction,
+  upsertMerchantRule,
   type BulkImportCategoryInput,
   type BulkImportRowInput,
 } from './repository';
 import { serializeTransactionsToCsv } from '../utils/csv';
-import type { Category, CategoryIconKey, Transaction } from './types';
+import type {
+  Category,
+  CategoryIconKey,
+  MerchantRule,
+  Transaction,
+  TransactionStatus,
+} from './types';
 
 export interface QuickAddState {
   visible: boolean;
@@ -59,6 +83,10 @@ interface BudgetDataContextValue {
   defaultBudgetCents: number;
   budgetsByMonth: Record<string, number>;
   monthTransactions: Transaction[];
+  pendingTransactions: Transaction[];
+  merchantRules: MerchantRule[];
+  autoCaptureVenmo: boolean;
+  autoCaptureAmex: boolean;
   transactionCount: number;
   quickAdd: QuickAddState;
   setSelectedDate: (ymd: string) => void;
@@ -103,9 +131,21 @@ interface BudgetDataContextValue {
       date: string;
       note?: string;
       excludeFromBudget?: boolean;
+      status?: TransactionStatus;
+      merchant?: string | null;
     }
   ) => Promise<void>;
   deleteTransaction: (id: string) => Promise<void>;
+  approvePending: (id: string, categoryId?: string) => Promise<void>;
+  dismissPending: (id: string) => Promise<void>;
+  setAutoCaptureEnabled: (
+    provider: 'venmo' | 'amex',
+    enabled: boolean
+  ) => Promise<void>;
+  syncCapturedNotifications: () => Promise<number>;
+  ingestNotifications: (
+    notifications: CapturedNotification[]
+  ) => Promise<{ queued: number; ignored: number }>;
   openQuickAdd: (presetDate?: string) => void;
   openEditTransaction: (txn: Transaction) => void;
   closeQuickAdd: () => void;
@@ -145,6 +185,12 @@ export function BudgetDataProvider({
     {}
   );
   const [monthTransactions, setMonthTransactions] = useState<Transaction[]>([]);
+  const [pendingTransactions, setPendingTransactions] = useState<Transaction[]>(
+    []
+  );
+  const [merchantRules, setMerchantRules] = useState<MerchantRule[]>([]);
+  const [autoCaptureVenmo, setAutoCaptureVenmo] = useState(true);
+  const [autoCaptureAmex, setAutoCaptureAmex] = useState(true);
   const [transactionCount, setTransactionCount] = useState(0);
   const [quickAdd, setQuickAdd] = useState<QuickAddState>({
     visible: false,
@@ -156,15 +202,29 @@ export function BudgetDataProvider({
 
   const loadDataForMonth = useCallback(
     async (monthKey: string) => {
-      const [activeCats, allCats, budgets, txns, txnCount, savedDefault] =
-        await Promise.all([
-          listCategories(db, false),
-          listCategories(db, true),
-          listMonthlyBudgets(db),
-          listTransactionsForMonth(db, monthKey),
-          countAllTransactions(db),
-          getAppSetting(db, 'default_monthly_budget_cents'),
-        ]);
+      const [
+        activeCats,
+        allCats,
+        budgets,
+        txns,
+        pending,
+        rules,
+        txnCount,
+        savedDefault,
+        savedVenmo,
+        savedAmex,
+      ] = await Promise.all([
+        listCategories(db, false),
+        listCategories(db, true),
+        listMonthlyBudgets(db),
+        listTransactionsForMonth(db, monthKey),
+        listPendingTransactions(db),
+        listMerchantRules(db),
+        countAllTransactions(db),
+        getAppSetting(db, 'default_monthly_budget_cents'),
+        getAppSetting(db, 'auto_capture_venmo'),
+        getAppSetting(db, 'auto_capture_amex'),
+      ]);
 
       const catMap: Record<string, Category> = {};
       for (const c of allCats) {
@@ -186,40 +246,123 @@ export function BudgetDataProvider({
         budgetMap,
         resolvedDefault,
         txns,
+        pending,
+        rules,
         txnCount,
+        venmoEnabled: savedVenmo !== 'false',
+        amexEnabled: savedAmex !== 'false',
       };
     },
     [db]
   );
 
+  const applyLoadedMonth = useCallback(
+    (res: Awaited<ReturnType<typeof loadDataForMonth>>) => {
+      setCategories(res.activeCats);
+      setAllCategoriesById(res.catMap);
+      setDefaultBudgetCents(res.resolvedDefault);
+      setBudgetsByMonth(res.budgetMap);
+      setMonthTransactions(res.txns);
+      setPendingTransactions(res.pending);
+      setMerchantRules(res.rules);
+      setTransactionCount(res.txnCount);
+      setAutoCaptureVenmo(res.venmoEnabled);
+      setAutoCaptureAmex(res.amexEnabled);
+      setReady(true);
+
+      const pkgs: string[] = [];
+      if (res.venmoEnabled) pkgs.push(VENMO_PACKAGE);
+      if (res.amexEnabled) pkgs.push(AMEX_PACKAGE);
+      setEnabledCapturePackages(pkgs);
+    },
+    []
+  );
+
   const refreshAll = useCallback(async () => {
     const res = await loadDataForMonth(viewMonthKey);
-    setCategories(res.activeCats);
-    setAllCategoriesById(res.catMap);
-    setDefaultBudgetCents(res.resolvedDefault);
-    setBudgetsByMonth(res.budgetMap);
-    setMonthTransactions(res.txns);
-    setTransactionCount(res.txnCount);
-    setReady(true);
-  }, [loadDataForMonth, viewMonthKey]);
+    applyLoadedMonth(res);
+  }, [applyLoadedMonth, loadDataForMonth, viewMonthKey]);
+
+  const ingestNotifications = useCallback(
+    async (
+      notifications: CapturedNotification[]
+    ): Promise<{ queued: number; ignored: number }> => {
+      if (notifications.length === 0) return { queued: 0, ignored: 0 };
+      const [activeCats, rules] = await Promise.all([
+        listCategories(db, false),
+        listMerchantRules(db),
+      ]);
+
+      const toInsert = [];
+      let ignored = 0;
+      for (const n of notifications) {
+        const parsed = parseSpendNotification(n);
+        if (!parsed) {
+          ignored += 1;
+          continue;
+        }
+        const suggestedCategoryId = suggestCategoryIdForNotification(
+          parsed,
+          activeCats,
+          rules
+        );
+        toInsert.push({
+          amountCents: parsed.amountCents,
+          categoryId: suggestedCategoryId,
+          date: parsed.date,
+          merchant: parsed.merchant,
+          note: parsed.note,
+          paymentMethod: parsed.paymentMethod,
+          importHash: parsed.importHash,
+        });
+      }
+
+      const queued = await insertPendingNotifications(db, toInsert);
+      if (queued > 0) {
+        await refreshAll();
+      }
+      return { queued, ignored };
+    },
+    [db, refreshAll]
+  );
+
+  const syncCapturedNotifications = useCallback(async () => {
+    const captured = drainCapturedNotifications();
+    if (captured.length === 0) return 0;
+    const { queued } = await ingestNotifications(captured);
+    return queued;
+  }, [ingestNotifications]);
 
   useEffect(() => {
     let active = true;
     void (async () => {
       const res = await loadDataForMonth(viewMonthKey);
       if (!active) return;
-      setCategories(res.activeCats);
-      setAllCategoriesById(res.catMap);
-      setDefaultBudgetCents(res.resolvedDefault);
-      setBudgetsByMonth(res.budgetMap);
-      setMonthTransactions(res.txns);
-      setTransactionCount(res.txnCount);
-      setReady(true);
+      applyLoadedMonth(res);
+      const captured = drainCapturedNotifications();
+      if (captured.length > 0 && active) {
+        await ingestNotifications(captured);
+      }
     })();
     return () => {
       active = false;
     };
-  }, [loadDataForMonth, viewMonthKey]);
+  }, [applyLoadedMonth, ingestNotifications, loadDataForMonth, viewMonthKey]);
+
+  useEffect(() => {
+    const unsubNative = subscribeToCapturedNotifications((item) => {
+      void ingestNotifications([item]);
+    });
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void syncCapturedNotifications();
+      }
+    });
+    return () => {
+      unsubNative();
+      appStateSub.remove();
+    };
+  }, [ingestNotifications, syncCapturedNotifications]);
 
   const setViewYearMonth = useCallback((year: number, month: number) => {
     const today = getTodayYMD();
@@ -387,23 +530,23 @@ export function BudgetDataProvider({
         date: string;
         note?: string;
         excludeFromBudget?: boolean;
+        status?: TransactionStatus;
+        merchant?: string | null;
       }
     ) => {
       await updateTransaction(db, id, input);
+      if (input.status === 'confirmed' && input.merchant) {
+        await upsertMerchantRule(db, input.merchant, input.categoryId);
+      }
       const parsed = parseYMD(input.date);
       setViewYear(parsed.year);
       setViewMonth(parsed.month);
       setSelectedDate(input.date);
       const targetKey = formatYM(parsed.year, parsed.month);
       const res = await loadDataForMonth(targetKey);
-      setCategories(res.activeCats);
-      setAllCategoriesById(res.catMap);
-      setDefaultBudgetCents(res.resolvedDefault);
-      setBudgetsByMonth(res.budgetMap);
-      setMonthTransactions(res.txns);
-      setTransactionCount(res.txnCount);
+      applyLoadedMonth(res);
     },
-    [db, loadDataForMonth]
+    [applyLoadedMonth, db, loadDataForMonth]
   );
 
   const deleteTransaction = useCallback(
@@ -412,6 +555,39 @@ export function BudgetDataProvider({
       await refreshAll();
     },
     [db, refreshAll]
+  );
+
+  const approvePending = useCallback(
+    async (id: string, categoryId?: string) => {
+      await approvePendingTransaction(db, id, categoryId);
+      await refreshAll();
+    },
+    [db, refreshAll]
+  );
+
+  const dismissPending = useCallback(
+    async (id: string) => {
+      await softDeleteTransaction(db, id);
+      await refreshAll();
+    },
+    [db, refreshAll]
+  );
+
+  const setAutoCaptureEnabled = useCallback(
+    async (provider: 'venmo' | 'amex', enabled: boolean) => {
+      const key =
+        provider === 'venmo' ? 'auto_capture_venmo' : 'auto_capture_amex';
+      await setAppSetting(db, key, enabled ? 'true' : 'false');
+      const nextVenmo = provider === 'venmo' ? enabled : autoCaptureVenmo;
+      const nextAmex = provider === 'amex' ? enabled : autoCaptureAmex;
+      setAutoCaptureVenmo(nextVenmo);
+      setAutoCaptureAmex(nextAmex);
+      const pkgs: string[] = [];
+      if (nextVenmo) pkgs.push(VENMO_PACKAGE);
+      if (nextAmex) pkgs.push(AMEX_PACKAGE);
+      setEnabledCapturePackages(pkgs);
+    },
+    [autoCaptureAmex, autoCaptureVenmo, db]
   );
 
   const openQuickAdd = useCallback(
@@ -484,6 +660,10 @@ export function BudgetDataProvider({
       defaultBudgetCents,
       budgetsByMonth,
       monthTransactions,
+      pendingTransactions,
+      merchantRules,
+      autoCaptureVenmo,
+      autoCaptureAmex,
       transactionCount,
       quickAdd,
       setSelectedDate,
@@ -503,6 +683,11 @@ export function BudgetDataProvider({
       addTransaction,
       editTransaction,
       deleteTransaction,
+      approvePending,
+      dismissPending,
+      setAutoCaptureEnabled,
+      syncCapturedNotifications,
+      ingestNotifications,
       openQuickAdd,
       openEditTransaction,
       closeQuickAdd,
@@ -521,6 +706,10 @@ export function BudgetDataProvider({
       defaultBudgetCents,
       budgetsByMonth,
       monthTransactions,
+      pendingTransactions,
+      merchantRules,
+      autoCaptureVenmo,
+      autoCaptureAmex,
       transactionCount,
       quickAdd,
       setViewYearMonth,
@@ -539,6 +728,11 @@ export function BudgetDataProvider({
       addTransaction,
       editTransaction,
       deleteTransaction,
+      approvePending,
+      dismissPending,
+      setAutoCaptureEnabled,
+      syncCapturedNotifications,
+      ingestNotifications,
       openQuickAdd,
       openEditTransaction,
       closeQuickAdd,

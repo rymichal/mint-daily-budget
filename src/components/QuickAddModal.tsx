@@ -134,6 +134,9 @@ export function QuickAddModal() {
           date: dateYMD,
           note,
           excludeFromBudget,
+          status:
+            editing.status === 'pending_review' ? 'confirmed' : undefined,
+          merchant: editing.merchant,
         });
       } else {
         await addTransaction({
@@ -545,7 +548,11 @@ export function QuickAddModal() {
               ]}
             >
               <Text style={[styles.saveBtnText, { color: theme.ctaText }]}>
-                {editing ? 'Save Changes' : 'Save Expense'}
+                {editing
+                  ? editing.status === 'pending_review'
+                    ? 'Approve & Save'
+                    : 'Save Changes'
+                  : 'Save Expense'}
               </Text>
             </Pressable>
           </ScrollView>
