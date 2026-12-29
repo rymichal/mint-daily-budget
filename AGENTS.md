@@ -1,4 +1,34 @@
-This is an Expo/React Native mobile application. Prioritize mobile-first patterns, performance, and cross-platform compatibility.
+This is **Mint Daily Budget**, an Android-first Expo / React Native (SDK 58, TypeScript) personal monthly budget tracker. Prioritize mobile-first patterns, snappy performance, and local-first reliability.
+
+## Project Context & Docs
+
+- **Active Backlog:** Read `docs/future_features.md` for all queued UI polish items, performance optimizations, and future features. Check off completed items there when verified.
+- **How We Run & Test:** Read `docs/startup_guide.md` for our Expo Development Build loop, EAS Cloud Build profiles, Android sideload/notification-access setup, and verification commands.
+
+### Product & Visual System
+- **Core Model:** Tracks expenses (USD `$`) against a configurable **Default Monthly Cap** (with optional per-month overrides in `monthly_budgets`), resetting on the 1st of each month, Sunday-first calendar week, and per-transaction `exclude_from_budget` ("Not in budget") support.
+- **Themes:** **Warm Paper** (light) and **Warm Espresso** (dark) with **System** default, defined in `src/theme/tokens.ts` and persisted in SQLite `app_settings`. Layout uses unified grouped cards and a floating pill bottom dock (`src/components/FloatingDock.tsx`) with an integrated `+` Quick Add button.
+
+### Codebase Map
+- `src/app/(tabs)/` — Screens: `index.tsx` (Calendar), `budget.tsx` (Monthly Breakdown), `settings.tsx` (Budget Cap, CSV Import/Export, Categories, Auto-Capture, Appearance).
+- `src/components/` — `FloatingDock.tsx`, `QuickAddModal.tsx`, `CategoryEditorModal.tsx`, `CategoryIcons.tsx`, `CsvImportModal.tsx`, `MonthJumpModal.tsx`, `PendingInboxModal.tsx`, `DevStatus.tsx`.
+- `src/db/` — Local-first `expo-sqlite` (`mint-daily-budget.db`, WAL mode, currently schema **v4**): `categories`, `transactions`, `monthly_budgets`, `app_settings`, `merchant_rules`. State & mutations live in `BudgetDataContext.tsx` and `repository.ts`.
+- `src/utils/` — Pure, RN-free TypeScript domain logic (`dates.ts`, `budget.ts`, `csv.ts`, `notificationParser.ts`) covered by unit tests in `tests/`.
+- `modules/mint-notification-listener/` — Local Expo native Android Kotlin module implementing `NotificationListenerService` for background Venmo (`com.venmo`) and Amex (`com.americanexpress.android.acctsvcs.us`) spend capture with an optional JS bridge (`requireOptionalNativeModule`).
+
+### Critical Gotchas (Do Not Break)
+- **SDK 58 Native Pins:** Keep `react-native-worklets@0.13.3` and `react-native-reanimated@4.7.1` pinned in `package.json`. Upgrading `react-native-worklets` to `0.15.0+` breaks `expo-modules-core` Android C++ compilation (`WORKLETS_STABLE_API_TARGET`).
+- **React 19 Override:** Keep `"overrides": { "react-dom": "19.3.0" }` in `package.json` to avoid npm peer dependency conflicts with `react@19.3.0`.
+- **Android CSV Picking:** Use `expo-file-system`'s `File.pickFileAsync()` (do not use `DocumentPicker` with `copyToCacheDirectory: true`, which triggers `Missing 'read' permission` in Expo Go's sandbox).
+- **Additive SQLite Migrations Only:** Always bump `CURRENT_SCHEMA_VERSION` in `src/db/migrations.ts` and migrate in place inside `withTransactionAsync`; never drop user tables.
+- **No Local Android SDK:** Native builds run in the cloud via EAS (`eas.json`). Do not check in generated `android/` or `ios/` folders.
+- **Privacy:** Never commit `.csv` exports or `.db` files (enforced by `.gitignore`).
+
+### Verification Gate
+Before finishing any task, run:
+1. `npx tsc --noEmit`
+2. `npx eslint .`
+3. `npm test`
 
 ## Expo has changed — do not trust your training data
 
